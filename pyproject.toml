@@ -1,0 +1,16 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Code imports from the repository root (e.g. `from src.service...`).
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+# Provisional: adjust after checking the team coding convention.
+line-length = 100
+extend-exclude = [".venv", "artifacts", "data"]
+
+[tool.ruff.lint]
+# Provisional: adjust after checking the team coding convention.
+# E/F: pycodestyle errors and pyflakes, I: import sorting,
+# B: bugbear (likely bugs), UP: pyupgrade (modern syntax)
+select = ["E", "F", "I", "B", "UP"]

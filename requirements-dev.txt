@@ -1,0 +1,4 @@
+# Development / test tools only. Runtime packages are in requirements.txt.
+pytest==9.2.0
+ruff==0.17.6
+httpx==0.29.0
