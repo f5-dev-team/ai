@@ -26,7 +26,8 @@ source .venv/bin/activate       # macOS / Linux
 pip install -r requirements.txt -r requirements-dev.txt
 
 # 환경변수 파일 생성 후 값 입력
-cp .env.example .env
+cp .env.example .env            # macOS / Linux / Git Bash / PowerShell
+copy .env.example .env          # Windows 명령 프롬프트(cmd)
 ```
 
 환경변수 목록은 `.env.example`을 참고하세요.
