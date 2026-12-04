@@ -1,12 +1,44 @@
+import logging
+import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
+from src.service.api.document_analyses import router as document_analyses_router
 from src.service.api.health import router as health_router
+from src.service.modules.document_analysis.analyzer import AnalyzeFn, analyze_placeholder
+from src.service.modules.document_analysis.jobs import AnalysisJobs
 
 
-app = FastAPI(
-    title="Scholarship AI Service",
-    description="장학금 추천 시스템 AI Service API",
-    version="0.1.0",
-)
+def create_app(
+    analyze: AnalyzeFn = analyze_placeholder,
+    clock: Callable[[], float] = time.monotonic,
+) -> FastAPI:
+    """앱을 만든다. 테스트에서는 분석 함수와 시계를 바꿔 넣을 수 있다."""
+    # uvicorn은 앱 로거를 설정하지 않으므로, 설정이 없을 때만 INFO 이상을 출력하게 한다.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-app.include_router(health_router)
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # 서버가 뜰 때 작업 저장소와 분석 전용 스레드를 만들고, 내려갈 때 정리한다.
+        jobs = AnalysisJobs(analyze=analyze, clock=clock)
+        app.state.analysis_jobs = jobs
+        try:
+            yield
+        finally:
+            jobs.shutdown()
+
+    app = FastAPI(
+        title="Scholarship AI Service",
+        description="장학금 추천 시스템 AI Service API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    app.include_router(health_router)
+    app.include_router(document_analyses_router)
+    return app
+
+
+app = create_app()
