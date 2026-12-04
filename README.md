@@ -41,6 +41,40 @@ python -m uvicorn src.service.main:app --reload --port 8000
 - 상태 확인: http://localhost:8000/health → `{"status": "ok"}`
 - API 문서: http://localhost:8000/docs
 
+## API
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/health` | 서버 상태 확인 |
+| POST | `/api/ai/document-analyses` | 공고 문서 분석을 등록한다. 분석이 끝나기를 기다리지 않고 **202**와 `analysisId`를 바로 돌려준다 |
+| GET | `/api/ai/document-analyses/{analysisId}` | 분석 상태와 결과를 돌려준다. 모르는 `analysisId`는 404 |
+
+요청 예시(Backend가 보내는 형식)와 응답 예시는 `tests/fixtures/`에 있습니다.
+
+```bash
+# 분석 등록
+curl -X POST http://localhost:8000/api/ai/document-analyses \
+  -H "Content-Type: application/json" \
+  -d @tests/fixtures/document_analysis_request.json
+# → {"analysisId":"doc-...","processingStatus":"QUEUED"}
+
+# 결과 조회 (위에서 받은 analysisId 사용)
+curl http://localhost:8000/api/ai/document-analyses/doc-...
+```
+
+- `processingStatus`: `QUEUED` → `RUNNING` → `COMPLETED` 또는 `FAILED`
+- 진행 중이거나 `FAILED`이면 `requirementsComplete`와 `requirements`는 `null`입니다.
+- 요청 후 100초 안에 분석이 끝나지 않으면 `COMPLETED`, `requirementsComplete: false`로 응답합니다.
+- 현재는 API 뼈대만 있습니다. 조건 추출이 아직 연결되지 않아 결과는 항상 `requirementsComplete: false`, `requirements: []`입니다.
+- 응답 형식은 Backend 검증 규칙과 맞춰져 있습니다. 필드를 추가하거나 타입을 바꾸면 Backend가 응답 전체를 버리므로, 스키마를 바꿀 때는 `tests/`의 계약 테스트를 함께 확인하세요.
+
+### 실행할 때 지켜야 할 것
+
+- **uvicorn 워커는 1개로 실행합니다** (`--workers` 옵션을 쓰지 않습니다). 분석 작업을 프로세스 메모리에 저장하기 때문에, 워커가 여러 개면 POST를 받은 프로세스와 GET을 받은 프로세스가 달라 404가 납니다.
+- **서버를 재시작하면 진행 중이던 작업이 사라집니다.** 그 뒤의 조회는 404가 됩니다. `--reload`도 코드를 저장할 때마다 재시작하므로, Backend와 연동해 확인할 때는 `--reload` 없이 실행합니다.
+- **끝난 작업(`COMPLETED`, `FAILED`)의 결과는 끝난 뒤 10분 동안만 보관합니다.** 그 뒤의 조회는 404입니다. 진행 중인 작업은 지우지 않습니다. Backend는 요청 후 2분 안에 결과를 읽습니다.
+- 경로 끝에 `/`를 붙이지 않습니다 (`/api/ai/document-analyses/`는 리다이렉트됩니다).
+
 ## 테스트와 린트
 
 ```bash
