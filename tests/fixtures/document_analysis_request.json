@@ -1,0 +1,8 @@
+{
+  "scholarshipId": "1001",
+  "scholarshipVersion": 2,
+  "sourceText": null,
+  "documents": [
+    { "documentId": "3001", "objectKey": "scholarship-originals/example.pdf" }
+  ]
+}
