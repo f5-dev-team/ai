@@ -13,7 +13,10 @@ from fastapi.testclient import TestClient
 
 from src.service.main import create_app
 from src.service.modules.document_analysis.analyzer import AnalysisOutput, analyze_placeholder
-from src.service.modules.document_analysis.jobs import ANALYSIS_DEADLINE_SECONDS
+from src.service.modules.document_analysis.jobs import (
+    ANALYSIS_DEADLINE_SECONDS,
+    JOB_RETENTION_SECONDS,
+)
 from src.service.modules.document_analysis.schemas import ANALYSIS_ID_PATTERN, Requirement
 from tests.contract_json import assert_same_json, load_fixture
 from tests.fakes import WAIT_SECONDS, BlockingAnalysis
@@ -311,6 +314,33 @@ def test_get_returns_backend_example_result_unchanged(make_client):
 
 def test_get_unknown_analysis_id_returns_404(make_client):
     assert make_client().get(f"{URL}/doc-unknown").status_code == 404
+
+
+# ---------- 끝난 작업의 보존 시간 ----------
+
+
+def test_get_returns_result_until_retention_then_404(make_client, clock):
+    client = make_client(clock=clock)
+    analysis_id = post_analysis(client)
+    wait_done(client, analysis_id)
+
+    clock.advance(JOB_RETENTION_SECONDS - 1)
+    assert_same_json(get_analysis(client, analysis_id), empty_completed(analysis_id))
+
+    clock.advance(1)
+    assert client.get(f"{URL}/{analysis_id}").status_code == 404
+
+
+def test_get_still_finds_job_in_progress_after_a_long_time(make_client, blocking_analysis, clock):
+    client = make_client(analyze=blocking_analysis, clock=clock)
+    analysis_id = post_analysis(client)
+    assert blocking_analysis.started.wait(WAIT_SECONDS)
+
+    clock.advance(10_000)
+    post_analysis(client)  # 새 작업을 등록하면서 정리가 돌아도 진행 중인 작업은 남는다
+
+    # 404가 아니다. 100초 마감은 지났으므로 빈 결과로 끝난 상태가 조회된다.
+    assert_same_json(get_analysis(client, analysis_id), empty_completed(analysis_id))
 
 
 # ---------- 그 밖 ----------

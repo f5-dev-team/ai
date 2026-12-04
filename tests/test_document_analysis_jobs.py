@@ -9,7 +9,11 @@ import re
 import pytest
 
 from src.service.modules.document_analysis.analyzer import AnalysisOutput, analyze_placeholder
-from src.service.modules.document_analysis.jobs import ANALYSIS_DEADLINE_SECONDS, AnalysisJobs
+from src.service.modules.document_analysis.jobs import (
+    ANALYSIS_DEADLINE_SECONDS,
+    JOB_RETENTION_SECONDS,
+    AnalysisJobs,
+)
 from src.service.modules.document_analysis.schemas import (
     ANALYSIS_ID_PATTERN,
     DocumentAnalysisRequest,
@@ -250,3 +254,111 @@ def test_source_text_is_never_logged(make_jobs, caplog, analyze):
 
     assert analysis_id in caplog.text
     assert SECRET_TEXT not in caplog.text
+
+
+# ---------- 끝난 작업의 보존 시간 ----------
+
+
+def test_retention_is_10_minutes():
+    assert JOB_RETENTION_SECONDS == 600
+
+
+@pytest.mark.parametrize(
+    ("analyze", "status"),
+    [(analyze_placeholder, ProcessingStatus.COMPLETED), (raise_error, ProcessingStatus.FAILED)],
+)
+def test_finished_job_is_kept_until_retention_then_removed(make_jobs, clock, analyze, status):
+    jobs = make_jobs(analyze)
+    analysis_id = jobs.submit(make_request())
+    wait_done(jobs, analysis_id)
+
+    clock.advance(JOB_RETENTION_SECONDS - 1)
+    assert jobs.get(analysis_id).status is status
+
+    clock.advance(1)
+    assert jobs.get(analysis_id) is None
+    assert len(jobs) == 0
+
+
+def test_submit_removes_all_jobs_past_retention(make_jobs, clock):
+    jobs = make_jobs(analyze_placeholder)
+    old_ids = [jobs.submit(make_request()) for _ in range(3)]
+    for analysis_id in old_ids:
+        wait_done(jobs, analysis_id)
+    assert len(jobs) == 3
+
+    clock.advance(JOB_RETENTION_SECONDS)
+    new_id = jobs.submit(make_request())
+    wait_done(jobs, new_id)
+
+    # 조회하지 않았는데도, 새 작업을 등록할 때 보존 시간이 지난 작업 3개가 지워졌다.
+    assert len(jobs) == 1
+    assert jobs.get(new_id) is not None
+    assert all(jobs.get(analysis_id) is None for analysis_id in old_ids)
+
+
+def test_submit_keeps_finished_jobs_within_retention(make_jobs, clock):
+    jobs = make_jobs(analyze_placeholder)
+    old_id = jobs.submit(make_request())
+    wait_done(jobs, old_id)
+
+    clock.advance(JOB_RETENTION_SECONDS - 1)
+    new_id = jobs.submit(make_request())
+    wait_done(jobs, new_id)
+
+    assert len(jobs) == 2
+    assert_empty_completed(jobs.get(old_id))
+
+
+def test_job_in_progress_is_never_removed(make_jobs, blocking_analysis, clock):
+    jobs = make_jobs(blocking_analysis)
+    running = jobs.submit(make_request())
+    assert blocking_analysis.started.wait(WAIT_SECONDS)
+    queued = jobs.submit(make_request())
+
+    clock.advance(10_000)
+    jobs.submit(make_request())  # 새 작업을 등록하면서 정리가 돈다
+
+    # 실행 중인 작업과 대기 중인 작업이 그대로 남아 있다.
+    assert len(jobs) == 3
+    # 남아 있으므로 조회된다. 100초 마감은 지났으니 이 조회에서 빈 결과로 끝난다.
+    assert_empty_completed(jobs.get(running))
+    assert_empty_completed(jobs.get(queued))
+
+
+def test_job_finished_by_deadline_follows_the_same_retention(make_jobs, blocking_analysis, clock):
+    jobs = make_jobs(blocking_analysis)
+    analysis_id = jobs.submit(make_request())
+    assert blocking_analysis.started.wait(WAIT_SECONDS)
+
+    clock.advance(ANALYSIS_DEADLINE_SECONDS)
+    assert_empty_completed(jobs.get(analysis_id))  # 이 조회에서 마감으로 끝났다
+
+    # 보존 시간은 요청 시각이 아니라 끝난 시각부터 센다.
+    clock.advance(JOB_RETENTION_SECONDS - 1)
+    assert_empty_completed(jobs.get(analysis_id))
+
+    clock.advance(1)
+    assert jobs.get(analysis_id) is None
+
+
+def test_worker_skips_queued_job_that_was_expired_and_removed(make_jobs, blocking_analysis, clock):
+    jobs = make_jobs(blocking_analysis)
+    first = jobs.submit(make_request())
+    assert blocking_analysis.started.wait(WAIT_SECONDS)
+    second = jobs.submit(make_request())
+
+    # 둘째 작업이 대기 중에 마감으로 끝나고, 보존 시간이 지나 지워진다.
+    clock.advance(ANALYSIS_DEADLINE_SECONDS)
+    assert_empty_completed(jobs.get(second))
+    clock.advance(JOB_RETENTION_SECONDS)
+    assert jobs.get(second) is None
+
+    # 워커가 지워진 둘째 작업을 꺼내도 실행하지 않고 넘어가며, 셋째 작업은 정상 처리한다.
+    blocking_analysis.release.set()
+    wait_done(jobs, first)
+    third = jobs.submit(make_request())
+    wait_done(jobs, third)
+
+    assert blocking_analysis.calls == 2
+    assert_empty_completed(jobs.get(third))
