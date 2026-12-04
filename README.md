@@ -66,6 +66,7 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 - 진행 중이거나 `FAILED`이면 `requirementsComplete`와 `requirements`는 `null`입니다.
 - 요청 후 100초 안에 분석이 끝나지 않으면 `COMPLETED`, `requirementsComplete: false`로 응답합니다.
 - 현재는 API 뼈대만 있습니다. 조건 추출이 아직 연결되지 않아 결과는 항상 `requirementsComplete: false`, `requirements: []`입니다.
+- 분석 결과는 저장하기 전에 Backend 검증 규칙으로 조건을 하나씩 검사합니다(`contract_validator.py`). 규칙을 어긴 조건은 응답에서 빼고 `requirementsComplete: false`로 응답합니다. 뺀 조건은 서버 로그에 `field`, `operator`, 이유만 남습니다.
 - 응답 형식은 Backend 검증 규칙과 맞춰져 있습니다. 필드를 추가하거나 타입을 바꾸면 Backend가 응답 전체를 버리므로, 스키마를 바꿀 때는 `tests/`의 계약 테스트를 함께 확인하세요.
 
 ### 실행할 때 지켜야 할 것
