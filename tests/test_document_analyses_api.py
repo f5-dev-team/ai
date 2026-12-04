@@ -13,11 +13,17 @@ from fastapi.testclient import TestClient
 
 from src.service.main import create_app
 from src.service.modules.document_analysis.analyzer import AnalysisOutput, analyze_placeholder
+from src.service.modules.document_analysis.contract_validator import validate_requirements
 from src.service.modules.document_analysis.jobs import (
     ANALYSIS_DEADLINE_SECONDS,
     JOB_RETENTION_SECONDS,
 )
-from src.service.modules.document_analysis.schemas import ANALYSIS_ID_PATTERN, Requirement
+from src.service.modules.document_analysis.schemas import (
+    ANALYSIS_ID_PATTERN,
+    DocumentAnalysisResult,
+    Requirement,
+    SourceLocation,
+)
 from tests.contract_json import assert_same_json, load_fixture
 from tests.fakes import WAIT_SECONDS, BlockingAnalysis
 
@@ -273,11 +279,19 @@ def test_get_after_100_seconds_returns_completed_empty_and_ignores_late_result(m
 
 def test_get_keeps_json_types_of_expected_value(make_client):
     values = [3, 3.5, "3", [1, 2], None]
+    # 값마다 Backend 규칙에 맞는 field와 operator를 짝지었다. 규칙을 어긴 조건은 응답에서 빠진다.
+    rules = [
+        ("grade", "EQ"),
+        ("cumulativeGpa", "EQ"),
+        ("incomeBracket", "EQ"),
+        ("grade", "IN"),
+        ("other", "TEXT"),
+    ]
     requirements = [
         Requirement(
-            field="grade", operator="EQ", expected_value=value, required=True, description="조건"
+            field=field, operator=operator, expected_value=value, required=True, description="조건"
         )
-        for value in values
+        for (field, operator), value in zip(rules, values, strict=True)
     ]
     client = make_client(
         analyze=lambda request: AnalysisOutput(
@@ -314,6 +328,172 @@ def test_get_returns_backend_example_result_unchanged(make_client):
 
 def test_get_unknown_analysis_id_returns_404(make_client):
     assert make_client().get(f"{URL}/doc-unknown").status_code == 404
+
+
+# ---------- 계약 검증: 형식이 틀린 분석 결과가 와도 GET은 200이다 ----------
+
+
+def valid_requirement(description: str = "2학년 이상") -> Requirement:
+    return Requirement(
+        field="grade", operator="GTE", expected_value=2, required=True, description=description
+    )
+
+
+def unvalidated_requirement(**changes) -> Requirement:
+    """검증 없이 만든 스키마 객체. 분석 코드가 model_construct를 쓰면 이런 값이 나올 수 있다."""
+    values = {
+        "field": "grade",
+        "operator": "GTE",
+        "expected_value": 2,
+        "gpa_scale": None,
+        "required": True,
+        "description": "2학년 이상",
+        "source_quote": None,
+        "source_location": None,
+    }
+    values.update(changes)
+    return Requirement.model_construct(**values)
+
+
+def dump(requirement: Requirement) -> dict:
+    return requirement.model_dump(mode="json", by_alias=True)
+
+
+# 검증기가 없던 때의 결과를 주석으로 적었다(2026-12-04 실행 확인).
+GARBAGE_REQUIREMENTS = [
+    pytest.param({"field": "grade"}, id="키가 빠진 dict (전에는 500)"),
+    pytest.param(None, id="None (전에는 500)"),
+    pytest.param("조건이 아닌 문자열", id="문자열 (전에는 500)"),
+    pytest.param(object(), id="object"),
+    pytest.param(valid_requirement(description="조건\ud800"), id="깨진 문자 (전에는 500)"),
+    pytest.param(
+        Requirement(
+            field="grade",
+            operator="GTE",
+            expected_value=float("nan"),
+            required=True,
+            description="조건",
+        ),
+        id="NaN (전에는 null로 바뀌어 나감)",
+    ),
+    pytest.param(
+        Requirement(
+            field="cumulativeGpa",
+            operator="GTE",
+            expected_value=3.5,
+            gpa_scale=float("inf"),
+            required=True,
+            description="조건",
+        ),
+        id="Infinity gpaScale (전에는 null로 바뀌어 나감)",
+    ),
+    pytest.param(
+        unvalidated_requirement(required="yes", expected_value={"a": 1}),
+        id="검증 없이 만든 객체의 타입 오류 (전에는 그대로 나감)",
+    ),
+    pytest.param(
+        unvalidated_requirement(
+            source_location=SourceLocation.model_construct(document_id=3001, page=2.5)
+        ),
+        id="검증 없이 만든 sourceLocation (전에는 그대로 나감)",
+    ),
+    pytest.param(
+        Requirement(
+            field="grade", operator="EQ", expected_value="3", required=True, description="조건"
+        ),
+        id="값 규칙 위반: grade EQ 문자열",
+    ),
+    pytest.param(
+        Requirement(
+            field="grade",
+            operator="GTE",
+            expected_value=2,
+            required=True,
+            description="조건",
+            source_location=SourceLocation(document_id="9999"),
+        ),
+        id="요청에 없는 documentId",
+    ),
+]
+
+
+@pytest.mark.parametrize("garbage", GARBAGE_REQUIREMENTS)
+def test_get_returns_200_with_only_valid_requirements_when_analysis_returns_garbage(
+    make_client, garbage
+):
+    kept = [valid_requirement("첫째"), valid_requirement("둘째")]
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(
+            requirements_complete=True, requirements=[kept[0], garbage, kept[1]]
+        )
+    )
+    analysis_id = post_analysis(client)
+    wait_done(client, analysis_id)
+
+    body = get_analysis(client, analysis_id)  # 200이 아니면 여기서 실패한다
+
+    assert body["processingStatus"] == "COMPLETED"
+    assert body["requirementsComplete"] is False
+    assert_same_json(body["requirements"], [dump(kept[0]), dump(kept[1])])
+    # 응답 전체가 스키마에 맞고, 나간 조건을 검증기에 다시 넣어도 전부 통과한다.
+    DocumentAnalysisResult.model_validate(body)
+    assert validate_requirements(body["requirements"], True, {"3001"}).rejected == []
+
+
+def test_get_returns_200_with_empty_requirements_when_every_requirement_is_garbage(make_client):
+    garbage = [param.values[0] for param in GARBAGE_REQUIREMENTS]
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(requirements_complete=True, requirements=garbage)
+    )
+    analysis_id = post_analysis(client)
+    wait_done(client, analysis_id)
+
+    assert_same_json(get_analysis(client, analysis_id), empty_completed(analysis_id))
+
+
+@pytest.mark.parametrize(
+    "requirements", [None, "조건", {"field": "grade"}], ids=["None", "문자열", "dict"]
+)
+def test_get_returns_200_failed_when_requirements_of_the_result_is_not_a_list(
+    make_client, requirements
+):
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(
+            requirements_complete=True, requirements=requirements
+        )
+    )
+    analysis_id = post_analysis(client)
+    wait_done(client, analysis_id)
+
+    body = get_analysis(client, analysis_id)
+
+    assert body["processingStatus"] == "FAILED"
+    assert body["requirementsComplete"] is None
+    assert body["requirements"] is None
+
+
+def test_rejected_requirement_text_is_never_logged(make_client, caplog):
+    secret_quote = "인용문-표식-51c2e8"
+    rejected = {
+        "field": "grade",
+        "operator": "GT",
+        "expectedValue": 2,
+        "required": True,
+        "description": SECRET_TEXT,
+        "sourceQuote": secret_quote,
+    }
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(requirements_complete=True, requirements=[rejected])
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        analysis_id = post_analysis(client)
+        wait_done(client, analysis_id)
+        get_analysis(client, analysis_id)
+
+    assert "field=grade operator=GT reason=operator" in caplog.text
+    assert SECRET_TEXT not in caplog.text
+    assert secret_quote not in caplog.text
 
 
 # ---------- 끝난 작업의 보존 시간 ----------
