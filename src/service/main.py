@@ -7,7 +7,11 @@ from fastapi import FastAPI
 
 from src.service.api.document_analyses import router as document_analyses_router
 from src.service.api.health import router as health_router
-from src.service.modules.document_analysis.analyzer import AnalyzeFn, analyze_placeholder
+from src.service.modules.document_analysis.analyzer import (
+    AnalyzeFn,
+    analyze_placeholder,
+    build_default_analyzer,
+)
 from src.service.modules.document_analysis.jobs import AnalysisJobs
 
 
@@ -41,4 +45,5 @@ def create_app(
     return app
 
 
-app = create_app()
+# 서버는 본문과 S3 첨부를 읽는 분석기를 쓴다. 테스트는 create_app()에 가짜 분석 함수를 넘긴다.
+app = create_app(analyze=build_default_analyzer())
