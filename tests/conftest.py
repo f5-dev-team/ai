@@ -1,6 +1,12 @@
-import pytest
+import os
 
-from tests.fakes import WAIT_SECONDS, BlockingAnalysis, FakeClock
+# 테스트가 개발자 컴퓨터의 .env(AWS 키, 버킷 이름)를 읽지 않게 한다.
+# src를 import하기 전에 설정해야 한다.
+os.environ.setdefault("PYTHON_DOTENV_DISABLED", "1")
+
+import pytest  # noqa: E402
+
+from tests.fakes import WAIT_SECONDS, BlockingAnalysis, FakeClock  # noqa: E402
 
 
 @pytest.fixture
