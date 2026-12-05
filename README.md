@@ -65,7 +65,28 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 - `processingStatus`: `QUEUED` → `RUNNING` → `COMPLETED` 또는 `FAILED`
 - 진행 중이거나 `FAILED`이면 `requirementsComplete`와 `requirements`는 `null`입니다.
 - 요청 후 100초 안에 분석이 끝나지 않으면 `COMPLETED`, `requirementsComplete: false`로 응답합니다.
-- 조건 추출은 아직 연결되지 않아 결과는 항상 `requirementsComplete: false`, `requirements: []`입니다.
+
+### 조건 추출 (LLM)
+
+- 출처(본문, 첨부)마다 LLM을 한 번씩 불러 자격 조건을 뽑습니다(`document_analysis/extractor.py`). 호출은 최대 4개를 동시에 보냅니다. 20,000자를 넘는 출처만 나눠 보냅니다.
+- LLM은 OpenAI Chat Completions의 구조화 출력(JSON 스키마 strict)을 씁니다. 프롬프트는 `document_analysis/prompts/condition_extraction.md`입니다.
+- 뽑은 조건의 `sourceQuote`가 그 출처에 글자 그대로 있는지 확인하고(줄바꿈·연속 공백은 공백 하나로 맞춘 뒤 비교), 없으면 그 조건을 뺍니다. 본문 인용은 `sourceLocation: null`, 첨부 인용은 `documentId`와 페이지(PDF에서 한 페이지 안에 있을 때만)를 붙입니다.
+- 값의 뜻을 바꾸지 않는 표기만 계약에 맞춥니다: 정수 field의 `3.0` → `3`, 소득 구간 이상/이하의 `"4"` → `4`, `TEXT` 조건에 붙은 값 → `null`. 학점 인용문에 `3. 5`처럼 갈라진 숫자가 보이면 값을 추측하지 않고 `TEXT`로 낮춥니다. `gpaScale`은 그 숫자가 인용문에 적혀 있을 때만 남기고(`4.50`과 `4.5`는 같은 수), 없으면 `null`로 둡니다.
+- `requirementsComplete`는 첨부를 모두 읽었고, 모든 LLM 호출이 성공했고, 검증·대조에서 빠진 조건이 없을 때만 `true`입니다.
+- 시간: 호출 하나는 최대 40초입니다. 분석 시작 뒤 80초가 지나면 새 호출을 하지 않고 그때까지의 조건으로 끝냅니다(`requirementsComplete: false`).
+- 오류: 429·5xx·연결 오류는 한 번만 다시 시도합니다. 그래도 실패하면 그 출처만 빠집니다. **시도한 호출이 모두 실패하면 `FAILED`** 입니다.
+- 환경변수
+
+| 이름 | 값 |
+|---|---|
+| `OPENAI_API_KEY` | OpenAI API 키. 코드로 넘기지 않고 SDK가 환경변수에서 읽습니다 |
+| `LLM_PROVIDER` | `openai` 또는 `mock`. 없으면 `openai`. 키가 없거나 모르는 값이면 분석이 `FAILED`로 끝납니다 |
+| `LLM_MODEL` | 기본 `gpt-5.4-mini` |
+| `LLM_REASONING_EFFORT` | 기본 `none` |
+
+- **`LLM_PROVIDER=mock`은 LLM을 부르지 않습니다.** 조건은 항상 0개이고 `requirementsComplete: false`입니다. 기동할 때 WARNING이 한 줄 남습니다. Backend는 이 응답도 "분석 완료"로 기록하고 같은 공고를 다시 분석하지 않으므로, mock 서버를 운영 Backend에 연결하면 안 됩니다.
+- 서버 로그에는 호출별 시간, 입력·출력 토큰 수, 뽑은 조건 수, 빠진 조건 수와 이유가 남습니다. 공고 본문, 인용문, API 키는 남기지 않습니다.
+- 테스트는 가짜 LLM만 쓰고 실제 API를 부르지 않습니다(`tests/conftest.py`가 `LLM_PROVIDER=mock`으로 고정합니다).
 
 ### 입력(본문과 첨부)
 

@@ -1,0 +1,928 @@
+"""조건 추출기: LLM 출력 → 검증 → 인용문 대조 → AnalysisOutput. 가짜 LLM만 쓴다."""
+
+import logging
+import time
+
+import pytest
+
+from src.service.modules.document_analysis.analyzer import AnalysisOutput
+from src.service.modules.document_analysis.contract_validator import validate_requirements
+from src.service.modules.document_analysis.extractor import (
+    CALL_TIMEOUT_SECONDS,
+    HARD_STOP_SECONDS,
+    NEW_CALL_CUTOFF_SECONDS,
+    PROMPT_VERSION,
+    RETRY_WAIT_SECONDS,
+    SCHEMA_NAME,
+    ConditionExtractionError,
+    ConditionExtractor,
+    build_json_schema,
+    load_prompt,
+)
+from src.service.modules.document_analysis.llm import LlmErrorKind
+from src.service.modules.document_analysis.schemas import Requirement, SourceLocation
+from src.service.modules.document_analysis.sources import SkippedDocument, SkipReason
+from tests.fakes import FakeClock
+from tests.llm_fakes import FakeLlmClient, cond, llm_error
+from tests.source_fakes import body_source, hwp_source, make_input, pdf_source
+
+BODY = (
+    "지원 자격: 3학년 이상 재학생으로서 직전 학기 평점 4.5 만점 기준 3.5 이상인 자. "
+    "2026년 2학기 학자금 지원구간 8구간 이하. 휴학생은 복학 예정자에 한함."
+)
+PDF_PAGES = [
+    "장학생 선발 공고\n지원 자격\n3학년 이상",
+    "여학생\n간호학과 또는 물리치료학과",
+    "경주시에 1년 이상 주민등록이",
+    "되어 있는 자",
+]
+LOGGER = "src.service.modules.document_analysis.extractor"
+
+GRADE = cond("3학년 이상", "grade", "GTE", 3, description="3학년 이상")
+GPA = cond(
+    "직전 학기 평점 4.5 만점 기준 3.5 이상",
+    "previousSemesterGpa",
+    "GTE",
+    3.5,
+    scale=4.5,
+    description="직전 학기 평점 3.5 이상",
+)
+
+
+def make_extractor(llm: FakeLlmClient, clock: FakeClock | None = None, **options):
+    clock = clock or FakeClock()
+    options.setdefault("sleep", clock.advance)
+    return ConditionExtractor(llm, clock=clock, **options)
+
+
+def body_input(text: str = BODY, **options):
+    return make_input(body_source(text), **options)
+
+
+def test_conditions_are_converted_to_requirements():
+    llm = FakeLlmClient([[GRADE, GPA]])
+
+    output = make_extractor(llm)(body_input())
+
+    assert output == AnalysisOutput(
+        requirements_complete=True,
+        requirements=[
+            Requirement(
+                field="grade",
+                operator="GTE",
+                expected_value=3,
+                gpa_scale=None,
+                required=True,
+                description="3학년 이상",
+                source_quote="3학년 이상",
+                source_location=None,
+            ),
+            Requirement(
+                field="previousSemesterGpa",
+                operator="GTE",
+                expected_value=3.5,
+                gpa_scale=4.5,
+                required=True,
+                description="직전 학기 평점 3.5 이상",
+                source_quote="직전 학기 평점 4.5 만점 기준 3.5 이상",
+                source_location=None,
+            ),
+        ],
+    )
+
+
+def test_llm_receives_prompt_unit_text_and_strict_schema():
+    llm = FakeLlmClient()
+
+    make_extractor(llm)(body_input())
+
+    (call,) = llm.calls
+    assert call.system == load_prompt()
+    assert call.user == BODY
+    assert call.schema_name == SCHEMA_NAME
+    assert call.json_schema == build_json_schema()
+    assert call.timeout == CALL_TIMEOUT_SECONDS
+
+
+def test_no_conditions_is_complete_and_empty():
+    output = make_extractor(FakeLlmClient([[]]))(body_input())
+
+    assert output == AnalysisOutput(requirements_complete=True, requirements=[])
+
+
+def test_source_location_follows_where_the_quote_was_found():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [
+                [
+                    cond("여학생", "gender", "EQ", "FEMALE"),
+                    cond(
+                        "경주시에 1년 이상 주민등록이 되어 있는 자",
+                        "residenceAddress",
+                        "EQ",
+                        "경주시",
+                    ),
+                ]
+            ],
+            "한글 문서": [[cond("추천서 제출", "other", "TEXT")]],
+        }
+    )
+    analysis_input = make_input(
+        body_source(BODY),
+        pdf_source("3001", PDF_PAGES),
+        hwp_source("3002", "한글 문서\n추천서 제출"),
+    )
+
+    output = make_extractor(llm)(analysis_input)
+
+    assert [(r.field, r.source_location) for r in output.requirements] == [
+        ("grade", None),
+        ("gender", SourceLocation(document_id="3001", page=2, section=None)),
+        ("residenceAddress", SourceLocation(document_id="3001", page=None, section=None)),
+        ("other", SourceLocation(document_id="3002", page=None, section=None)),
+    ]
+    assert output.requirements_complete is True
+
+
+def test_source_quote_is_returned_with_normalized_whitespace():
+    llm = FakeLlmClient([[cond("지원 자격\n3학년   이상", "grade", "GTE", 3)]])
+
+    output = make_extractor(llm)(make_input(pdf_source("3001", PDF_PAGES)))
+
+    assert output.requirements[0].source_quote == "지원 자격 3학년 이상"
+    assert output.requirements[0].source_location == SourceLocation(
+        document_id="3001", page=1, section=None
+    )
+
+
+def test_quote_is_checked_against_its_own_source_only():
+    # "여학생"은 PDF에만 있다. 본문 호출이 이 인용문을 돌려주면 빠진다.
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[cond("여학생", "gender", "EQ", "FEMALE")]],
+            "장학생 선발 공고": [[]],
+        }
+    )
+
+    output = make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert output == AnalysisOutput(requirements_complete=False, requirements=[])
+
+
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        pytest.param(
+            cond("직전 학기 평점 3.0 이상", "previousSemesterGpa", "GTE", 3.0), id="없는 인용문"
+        ),
+        pytest.param(cond("", "grade", "GTE", 3), id="빈 인용문"),
+        pytest.param(cond("  \n ", "grade", "GTE", 3), id="공백뿐인 인용문"),
+        pytest.param({k: v for k, v in GRADE.items() if k != "required"}, id="키 빠짐"),
+        pytest.param({**GRADE, "confidence": 0.9}, id="모르는 키"),
+        pytest.param({**GRADE, "required": "true"}, id="required가 문자열"),
+        pytest.param({**GRADE, "expectedValue": True}, id="expectedValue가 boolean"),
+        pytest.param({**GRADE, "expectedValue": [3, "4"]}, id="배열 타입 섞임"),
+        pytest.param({**GRADE, "sourceQuote": None}, id="인용문 null"),
+        pytest.param({**GRADE, "expected_value": 3}, id="snake_case 키"),
+        pytest.param("3학년 이상", id="객체가 아님"),
+        pytest.param(None, id="null 원소"),
+    ],
+)
+def test_bad_condition_is_dropped_and_the_rest_is_kept_incomplete(bad_item):
+    llm = FakeLlmClient([[bad_item, GPA]])
+
+    output = make_extractor(llm)(body_input())
+
+    assert [r.field for r in output.requirements] == ["previousSemesterGpa"]
+    assert output.requirements_complete is False
+
+
+@pytest.mark.parametrize("description", ["", "  \n\t "], ids=["빈 문자열", "공백뿐"])
+def test_blank_description_is_dropped_with_its_own_reason(description, caplog):
+    llm = FakeLlmClient([[{**GRADE, "description": description}, GPA]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input())
+
+    assert [r.field for r in output.requirements] == ["previousSemesterGpa"]
+    assert output.requirements_complete is False
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "extracted=2 kept=1 dropped=1" in logs
+    assert "reasons=description_empty:1" in logs
+
+
+def test_blank_description_copy_does_not_push_out_the_valid_duplicate():
+    # PR #13 리뷰: 빈 설명 사본이 먼저 와도 정상 사본이 남아야 한다.
+    llm = FakeLlmClient([[{**GRADE, "description": " "}, GRADE]])
+
+    output = make_extractor(llm)(body_input())
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    assert [(r.field, r.description) for r in output.requirements] == [("grade", "3학년 이상")]
+    assert checked.rejected == []
+    # 빈 사본은 빠진 조건으로 센다.
+    assert output.requirements_complete is False
+
+
+def test_skipped_attachment_makes_result_incomplete():
+    skipped = (SkippedDocument("3001", SkipReason.DOWNLOAD_FAILED, "404"),)
+
+    output = make_extractor(FakeLlmClient([[GRADE]]))(body_input(skipped=skipped))
+
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert output.requirements_complete is False
+
+
+def test_always_incomplete_overrides_a_clean_result():
+    extractor = make_extractor(FakeLlmClient([[GRADE, GPA]]), always_incomplete=True)
+
+    output = extractor(body_input())
+
+    assert [r.field for r in output.requirements] == ["grade", "previousSemesterGpa"]
+    assert output.requirements_complete is False
+
+
+def test_failed_call_drops_only_that_source():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [llm_error(LlmErrorKind.TIMEOUT)],
+        }
+    )
+
+    output = make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert output.requirements_complete is False
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(llm_error(LlmErrorKind.TIMEOUT), id="timeout"),
+        pytest.param(llm_error(LlmErrorKind.BAD_REQUEST, 400), id="400"),
+        pytest.param(llm_error(LlmErrorKind.NOT_CONFIGURED), id="키 없음"),
+        pytest.param(llm_error(LlmErrorKind.TRUNCATED), id="잘림"),
+        pytest.param(llm_error(LlmErrorKind.REFUSAL), id="거부"),
+        pytest.param(RuntimeError("공고 본문이 섞인 메시지"), id="예상 못 한 예외"),
+        pytest.param("JSON이 아님", id="JSON 아님"),
+        pytest.param('{"conditions": {"field": "grade"}}', id="conditions가 배열이 아님"),
+        pytest.param("[]", id="객체가 아님"),
+    ],
+)
+def test_every_call_failed_raises_without_retry(outcome):
+    llm = FakeLlmClient([outcome])
+
+    with pytest.raises(ConditionExtractionError):
+        make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert len(llm.calls) == 2  # 출처마다 한 번. 재시도하지 않는 오류다.
+
+
+def test_error_raised_for_total_failure_does_not_carry_text():
+    llm = FakeLlmClient([RuntimeError("공고 본문이 섞인 메시지")])
+
+    with pytest.raises(ConditionExtractionError) as raised:
+        make_extractor(llm)(body_input())
+
+    assert "공고 본문" not in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("kind", "status"),
+    [
+        (LlmErrorKind.RATE_LIMIT, 429),
+        (LlmErrorKind.SERVER, 503),
+        (LlmErrorKind.CONNECTION, None),
+    ],
+)
+def test_retryable_error_is_retried_once_and_can_succeed(kind, status):
+    clock = FakeClock()
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    llm = FakeLlmClient([llm_error(kind, status), [GRADE]])
+
+    output = make_extractor(llm, clock, sleep=sleep)(body_input())
+
+    assert len(llm.calls) == 2
+    assert sleeps == [RETRY_WAIT_SECONDS]
+    assert output == AnalysisOutput(
+        requirements_complete=True,
+        requirements=[
+            Requirement(
+                field="grade",
+                operator="GTE",
+                expected_value=3,
+                required=True,
+                description="3학년 이상",
+                source_quote="3학년 이상",
+            )
+        ],
+    )
+
+
+def test_retry_happens_only_once():
+    llm = FakeLlmClient([llm_error(LlmErrorKind.RATE_LIMIT, 429)])  # 계속 429
+
+    with pytest.raises(ConditionExtractionError):
+        make_extractor(llm)(body_input())
+
+    assert len(llm.calls) == 2
+
+
+def test_second_failure_drops_only_that_source():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [llm_error(LlmErrorKind.SERVER, 500)],
+        }
+    )
+
+    output = make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert len(llm.calls) == 3  # 본문 1번, PDF 2번
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert output.requirements_complete is False
+
+
+def test_retry_timeout_is_cut_to_the_remaining_budget():
+    clock = FakeClock()
+    # 첫 호출이 60초 걸린 뒤 429. 1초 쉬고 다시 부르면 경과 61초다.
+    llm = FakeLlmClient(
+        [llm_error(LlmErrorKind.RATE_LIMIT, 429), [GRADE]],
+        on_call=lambda call: clock.advance(60) if len(llm.calls) == 1 else None,
+    )
+
+    output = make_extractor(llm, clock)(body_input(started_at=clock()))
+
+    assert [call.timeout for call in llm.calls] == [
+        CALL_TIMEOUT_SECONDS,
+        HARD_STOP_SECONDS - 60 - RETRY_WAIT_SECONDS,
+    ]
+    assert output.requirements_complete is True
+
+
+def test_call_timeout_shrinks_as_the_analysis_gets_older():
+    clock = FakeClock()
+    started_at = clock()
+    clock.advance(70)  # 입력을 읽는 데 70초를 쓴 경우
+    llm = FakeLlmClient([[GRADE]])
+
+    make_extractor(llm, clock)(body_input(started_at=started_at))
+
+    assert [call.timeout for call in llm.calls] == [HARD_STOP_SECONDS - 70]
+
+
+def test_no_retry_after_the_cutoff():
+    clock = FakeClock()
+    llm = FakeLlmClient(
+        [llm_error(LlmErrorKind.RATE_LIMIT, 429), [GRADE]],
+        on_call=lambda call: clock.advance(NEW_CALL_CUTOFF_SECONDS),
+    )
+
+    with pytest.raises(ConditionExtractionError):
+        make_extractor(llm, clock)(body_input(started_at=clock()))
+
+    assert len(llm.calls) == 1
+
+
+def test_no_new_call_after_the_cutoff_and_partial_result_is_incomplete():
+    clock = FakeClock()
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [[cond("여학생", "gender", "EQ", "FEMALE")]],
+        },
+        on_call=lambda call: clock.advance(NEW_CALL_CUTOFF_SECONDS + 5),
+    )
+    analysis_input = make_input(
+        body_source(BODY), pdf_source("3001", PDF_PAGES), started_at=clock()
+    )
+
+    # 호출을 한 번에 하나씩 보내 순서를 고정한다. 본문 호출이 85초를 쓴다.
+    output = make_extractor(llm, clock, max_concurrency=1)(analysis_input)
+
+    assert [call.user for call in llm.calls] == [BODY]
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert output.requirements_complete is False
+
+
+def test_nothing_attempted_after_the_cutoff_completes_empty_instead_of_failing():
+    clock = FakeClock()
+    started_at = clock()
+    clock.advance(NEW_CALL_CUTOFF_SECONDS)
+    llm = FakeLlmClient([[GRADE]])
+
+    output = make_extractor(llm, clock)(body_input(started_at=started_at))
+
+    assert llm.calls == []
+    assert output == AnalysisOutput(requirements_complete=False, requirements=[])
+
+
+def test_requirements_follow_source_order_even_when_a_later_call_returns_first():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [[cond("여학생", "gender", "EQ", "FEMALE")]],
+        },
+        # 본문 호출이 늦게 끝나게 한다.
+        on_call=lambda call: time.sleep(0.05) if "지원 자격:" in call.user else None,
+    )
+
+    extractor = ConditionExtractor(llm)  # 실제 시계
+    output = extractor(
+        make_input(body_source(BODY), pdf_source("3001", PDF_PAGES), started_at=time.monotonic())
+    )
+
+    assert [r.field for r in output.requirements] == ["grade", "gender"]
+
+
+@pytest.mark.parametrize(
+    ("item", "expected_value"),
+    [
+        pytest.param(cond("3학년 이상", "grade", "GTE", 3.0), 3, id="grade 3.0 → 3"),
+        pytest.param(cond("3학년 이상", "grade", "IN", [3.0, 4.0]), [3, 4], id="grade 배열"),
+        pytest.param(cond("3학년 이상", "age", "LTE", 29.0), 29, id="age"),
+        pytest.param(cond("3학년 이상", "volunteerHours", "GTE", 40.0), 40, id="volunteerHours"),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8.0),
+            8,
+            id="incomeBracket 8.0",
+        ),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", "8"), 8, id='LTE "8" → 8'
+        ),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "GTE", "08"), 8, id='GTE "08" → 8'
+        ),
+    ],
+)
+def test_value_notation_is_fixed_to_the_contract_form(item, expected_value):
+    output = make_extractor(FakeLlmClient([[item]]))(body_input())
+
+    (requirement,) = output.requirements
+    assert requirement.expected_value == expected_value
+    values = expected_value if isinstance(expected_value, list) else [expected_value]
+    actual = requirement.expected_value
+    actual_values = actual if isinstance(actual, list) else [actual]
+    assert [type(value) for value in actual_values] == [type(value) for value in values]
+    assert type(actual) is type(expected_value)
+    # 고친 값은 Backend 계약 규칙을 통과한다.
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+
+
+@pytest.mark.parametrize(
+    ("item", "expected_value"),
+    [
+        pytest.param(
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "previousSemesterGpa", "GTE", 3.0),
+            3.0,
+            id="학점 3.0은 그대로",
+        ),
+        pytest.param(cond("3학년 이상", "grade", "GTE", 3.5), 3.5, id="정수가 아닌 값은 그대로"),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "EQ", "8"),
+            "8",
+            id='EQ "8"은 문자열',
+        ),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "IN", ["1", "2"]),
+            ["1", "2"],
+            id="IN 숫자 문자열 배열",
+        ),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", "나"), "나", id='LTE "나"'
+        ),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", "8구간"),
+            "8구간",
+            id='"8구간"',
+        ),
+        pytest.param(
+            cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", " 8"), " 8", id="공백 섞임"
+        ),
+        pytest.param(cond("3학년 이상", "grade", "GTE", "3"), "3", id='grade "3"은 건드리지 않음'),
+    ],
+)
+def test_other_values_are_left_as_they_are(item, expected_value):
+    output = make_extractor(FakeLlmClient([[item]]))(body_input())
+
+    (requirement,) = output.requirements
+    assert requirement.expected_value == expected_value
+    assert type(requirement.expected_value) is type(expected_value)
+
+
+def test_income_bracket_that_cannot_become_a_number_is_left_to_the_contract_validator():
+    item = cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", "나")
+
+    output = make_extractor(FakeLlmClient([[item, GRADE]]))(body_input())
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    assert output.requirements_complete is True  # 추출기는 빼지 않는다
+    assert [(r.field, r.reason) for r in checked.rejected] == [("incomeBracket", "expected_value")]
+    assert [r.field for r in checked.requirements] == ["grade"]
+    assert checked.requirements_complete is False
+
+
+def test_expected_value_types_are_plain_list_and_str():
+    llm = FakeLlmClient([[cond("재학생", "enrollmentStatus", "IN", ["ENROLLED", "ON_LEAVE"])]])
+
+    output = make_extractor(llm)(body_input())
+
+    value = output.requirements[0].expected_value
+    assert type(value) is list
+    assert [type(element) for element in value] == [str, str]
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        ("직전 학기 평점 3. 5 이상", "previousSemesterGpa"),
+        ("전체 평점 4. 5 만점 기준 3.5 이상", "cumulativeGpa"),
+    ],
+)
+def test_broken_decimal_in_gpa_quote_is_downgraded_to_text(text, field):
+    llm = FakeLlmClient([[cond(text, field, "GTE", 3.5, scale=4.5)]])
+
+    output = make_extractor(llm)(body_input(f"지원 자격: {text}인 자"))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value, requirement.gpa_scale) == (
+        "TEXT",
+        None,
+        None,
+    )
+    assert requirement.source_quote == text
+    # 빼지 않고 낮춘 것이라 "빠진 조건"이 아니다.
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+
+
+def test_numbered_list_before_a_normal_decimal_is_not_downgraded():
+    text = "1. 3.5 이상(4.5 만점)"
+    llm = FakeLlmClient([[cond(text, "cumulativeGpa", "GTE", 3.5, scale=4.5)]])
+
+    output = make_extractor(llm)(body_input(f"성적 기준 {text}"))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value, requirement.gpa_scale) == (
+        "GTE",
+        3.5,
+        4.5,
+    )
+
+
+def test_broken_decimal_rule_applies_to_gpa_fields_only():
+    text = "봉사 3. 5 시간 이상"
+    llm = FakeLlmClient([[cond(text, "volunteerHours", "GTE", 5)]])
+
+    output = make_extractor(llm)(body_input(text))
+
+    assert (output.requirements[0].operator, output.requirements[0].expected_value) == ("GTE", 5)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param(cond("재학생", "incomeBracket", "TEXT", "기초생활수급자"), id="문자열 값"),
+        pytest.param(cond("재학생", "other", "TEXT", ["ENROLLED", "ON_LEAVE"]), id="배열 값"),
+        pytest.param(
+            cond(
+                "직전 학기 평점 4.5 만점 기준 3.5 이상",
+                "previousSemesterGpa",
+                "TEXT",
+                3.5,
+                scale=4.5,
+            ),
+            id="값과 gpaScale",
+        ),
+        pytest.param(
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "TEXT", scale=4.5),
+            id="gpaScale만",
+        ),
+    ],
+)
+def test_text_condition_values_are_cleared_instead_of_losing_the_condition(item):
+    # 그대로 두면 계약 6-3·6-4 위반으로 검증기가 조건을 뺀다.
+    assert validate_requirements([item], True, set()).rejected != []
+
+    output = make_extractor(FakeLlmClient([[item]]))(body_input())
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    (requirement,) = output.requirements
+    assert (requirement.field, requirement.operator) == (item["field"], "TEXT")
+    assert (requirement.expected_value, requirement.gpa_scale) == (None, None)
+    assert requirement.source_quote == item["sourceQuote"]
+    # 값을 지운 것이지 조건을 뺀 것이 아니다.
+    assert output.requirements_complete is True
+    assert checked.rejected == []
+    assert checked.requirements_complete is True
+
+
+GPA_WITHOUT_SCALE = "직전학기 성적 평점 3.0점 이상인 자"
+
+
+def test_gpa_scale_that_is_not_in_the_quote_is_cleared_and_the_condition_is_kept(caplog):
+    # 12/5 실제 실행(v2): 만점 표기가 없는 구절에 모델이 gpaScale 4.5를 붙였다.
+    llm = FakeLlmClient([[cond(GPA_WITHOUT_SCALE, "previousSemesterGpa", "GTE", 3.0, scale=4.5)]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(f"지원 자격: {GPA_WITHOUT_SCALE}"))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value) == ("GTE", 3.0)
+    assert requirement.gpa_scale is None
+    # 값 하나를 지운 것이지 조건을 뺀 것이 아니다.
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "extracted=1 kept=1 dropped=0 downgraded=0 textCleared=0 gpaScaleCleared=1" in logs
+    assert "textCleared=0 gpaScaleCleared=1 deduped=0 complete=True" in logs
+
+
+@pytest.mark.parametrize(
+    ("text", "scale"),
+    [
+        pytest.param("직전 학기 평점 4.5 만점 기준 3.5 이상", 4.5, id="4.5 만점"),
+        pytest.param("직전 학기 평점 4.50 만점 기준 3.5 이상", 4.5, id="4.50 만점은 4.5와 같은 수"),
+        pytest.param("전체 평점 4.3 만점 기준 3.3 이상", 4.3, id="4.3 만점"),
+        pytest.param("평점 3.5 이상(4.5만점)", 4.5, id="붙여 쓴 만점"),
+    ],
+)
+def test_gpa_scale_written_in_the_quote_is_kept(text, scale, caplog):
+    llm = FakeLlmClient([[cond(text, "previousSemesterGpa", "GTE", 3.3, scale=scale)]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(f"지원 자격: {text}인 자"))
+
+    assert output.requirements[0].gpa_scale == scale
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "gpaScaleCleared=0 deduped=0" in logs
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("평점 14.5점 만점 기준 3.5 이상", id="14.5 안의 4.5"),
+        pytest.param("평점 4.55 만점 기준 3.5 이상", id="4.55 안의 4.5"),
+    ],
+)
+def test_gpa_scale_is_compared_as_a_number_not_as_text(text):
+    llm = FakeLlmClient([[cond(text, "cumulativeGpa", "GTE", 3.5, scale=4.5)]])
+
+    output = make_extractor(llm)(body_input(text))
+
+    assert output.requirements[0].gpa_scale is None
+
+
+def test_cleared_text_values_are_counted_in_the_log_separately_from_dropped(caplog):
+    llm = FakeLlmClient(
+        [
+            [
+                cond("재학생", "enrollmentStatus", "TEXT", "ENROLLED"),
+                cond("휴학생은 복학 예정자에 한함", "enrollmentStatus", "TEXT"),  # 이미 null
+                GRADE,
+            ]
+        ]
+    )
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input())
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "extracted=3 kept=3 dropped=0 downgraded=0 textCleared=1 gpaScaleCleared=0" in logs
+    assert "dropped=0 downgraded=0 textCleared=1 gpaScaleCleared=0 deduped=0 complete=True" in logs
+
+
+def test_same_condition_from_body_and_attachment_keeps_the_body_one():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE, cond("휴학생은 복학 예정자에 한함", "enrollmentStatus")]],
+            "장학생 선발 공고": [
+                [
+                    # PDF 1쪽에도 "3학년 이상"이 그대로 있다.
+                    cond("3학년 이상", "grade", "GTE", 3),
+                    cond("여학생", "gender", "EQ", "FEMALE"),
+                ]
+            ],
+        }
+    )
+
+    output = make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert [(r.field, r.source_quote, r.source_location) for r in output.requirements] == [
+        ("grade", "3학년 이상", None),
+        ("enrollmentStatus", "휴학생은 복학 예정자에 한함", None),
+        ("gender", "여학생", SourceLocation(document_id="3001", page=2, section=None)),
+    ]
+    # 중복 제거는 "빠진 조건"으로 세지 않는다.
+    assert output.requirements_complete is True
+
+
+def test_same_structure_with_a_different_quote_is_kept_from_both_sources():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [[cond("지원 자격 3학년 이상", "grade", "GTE", 3)]],
+        }
+    )
+
+    output = make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("3학년 이상", None),
+        ("지원 자격 3학년 이상", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
+QUALIFIED = (
+    "지원 자격: 2026년 1학기 학자금 지원구간 8구간 이하. 2026년 2학기 학자금 지원구간 8구간 이하. "
+    "경주시에 1년 이상 주민등록이 되어 있는 자. 경주시에 2년 이상 주민등록이 되어 있는 자."
+)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            cond("2026년 1학기 학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8),
+            cond("2026년 2학기 학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8),
+            id="소득 구간 학기가 다름",
+        ),
+        pytest.param(
+            cond("경주시에 1년 이상 주민등록이 되어 있는 자", "residenceAddress", "EQ", "경주시"),
+            cond("경주시에 2년 이상 주민등록이 되어 있는 자", "residenceAddress", "EQ", "경주시"),
+            id="거주 기간이 다름",
+        ),
+    ],
+)
+def test_conditions_that_differ_only_by_a_qualifier_in_the_quote_are_both_kept(first, second):
+    # PR #13 리뷰: 연도·학기·거주 기간은 값에 담기지 않고 인용문에만 있다.
+    output = make_extractor(FakeLlmClient([[first, second]]))(body_input(QUALIFIED))
+
+    assert [r.source_quote for r in output.requirements] == [
+        first["sourceQuote"],
+        second["sourceQuote"],
+    ]
+    assert output.requirements_complete is True
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "kept"),
+    [
+        pytest.param(
+            cond("재학생", "enrollmentStatus", "IN", ["ENROLLED", "ON_LEAVE"]),
+            cond("재학생", "enrollmentStatus", "IN", ["ON_LEAVE", "ENROLLED"]),
+            1,
+            id="배열 순서만 다름",
+        ),
+        pytest.param(cond("재학생"), cond("재학생"), 1, id="TEXT, 인용문 같음"),
+        pytest.param(cond("재학생"), cond("휴학생"), 2, id="TEXT, 인용문 다름"),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("재학생", "grade", "GTE", 3),
+            2,
+            id="구조 같음, 인용문 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상", "grade", "GTE", 4),
+            2,
+            id="값 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상", "grade", "EQ", 3),
+            2,
+            id="operator 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상", "grade", "GTE", 3, required=False),
+            2,
+            id="required 다름",
+        ),
+        pytest.param(
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5),
+            2,
+            id="gpaScale 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "incomeBracket", "EQ", 3),
+            cond("3학년 이상", "incomeBracket", "EQ", "3"),
+            2,
+            id='3과 "3"은 다른 값',
+        ),
+    ],
+)
+def test_duplicate_rule(first, second, kept):
+    output = make_extractor(FakeLlmClient([[first, second]]))(body_input())
+
+    assert len(output.requirements) == kept
+    assert output.requirements[0].source_quote == first["sourceQuote"]
+
+
+RULE_EXAMPLES = [
+    cond("3학년 이상", "grade", "GTE", 3),
+    cond("재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+    cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "previousSemesterGpa", "GTE", 3.5, scale=4.5),
+    cond("전체 평점 4.3 만점 기준 3.3 이상", "cumulativeGpa", "GTE", 3.3, scale=4.3),
+    cond("재학생 및 휴학생", "enrollmentStatus", "IN", ["ENROLLED", "ON_LEAVE"]),
+    cond("휴학생은 복학 예정자에 한함", "enrollmentStatus", "TEXT"),
+    cond("졸업예정자", "enrollmentStatus", "TEXT"),
+    cond("여학생", "gender", "EQ", "FEMALE"),
+    cond("2026년 3월 1일 기준 만 29세 이하", "age", "LTE", 29),
+    cond("봉사활동 40시간 이상", "volunteerHours", "GTE", 40),
+    cond("간호학과 또는 물리치료학과", "department", "IN", ["간호학과", "물리치료학과"]),
+    cond("2026년 2학기 학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8),
+    cond("2026년 2학기 1·2구간", "incomeBracket", "IN", [1, 2]),
+    cond("2027년 1학기 가 또는 나 그룹", "incomeBracket", "IN", ["가", "나"]),
+    cond("2027년 1학기 나 그룹 이하", "incomeBracket", "TEXT"),
+    cond("기초생활수급자", "incomeBracket", "TEXT"),
+    cond("학자금 지원구간 4구간 이하 또는 차상위계층", "other", "TEXT"),
+    cond("경주시에 2년 이상 주민등록이 되어 있는 자", "residenceAddress", "EQ", "경상북도 경주시"),
+    cond("직전 학기 평점 3. 5 이상", "previousSemesterGpa", "GTE", 3.5, scale=4.5),
+    cond("타 장학금 수혜자 제외", "other", "TEXT", required=True),
+    cond("저소득층 우대", "other", "TEXT", required=False),
+]
+
+
+def test_prompt_rule_examples_pass_the_backend_contract():
+    text = " / ".join(item["sourceQuote"] for item in RULE_EXAMPLES)
+    llm = FakeLlmClient([RULE_EXAMPLES])
+
+    output = make_extractor(llm)(make_input(pdf_source("3001", [text])))
+    checked = validate_requirements(output.requirements, output.requirements_complete, {"3001"})
+
+    assert len(output.requirements) == len(RULE_EXAMPLES)
+    assert checked.rejected == []
+    assert checked.requirements_complete is True
+    assert all(
+        r.source_location == SourceLocation(document_id="3001", page=1, section=None)
+        for r in checked.requirements
+    )
+
+
+def test_logs_have_counts_and_tokens_but_no_notice_text(caplog):
+    secret_description = "설명에만 있는 비밀 문구"
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [
+                [
+                    cond("3학년 이상", "grade", "GTE", 3, description=secret_description),
+                    cond("원문에 없는 인용문", "other", "TEXT"),
+                    {"sourceQuote": "3학년 이상"},
+                ]
+            ],
+            "장학생 선발 공고": [RuntimeError("예외 메시지에 섞인 여학생 본문")],
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert f"inputTokens={len(BODY)}" in logs
+    assert "outputTokens=" in logs
+    assert "documentId=- part=1/1 attempt=1" in logs
+    assert "extracted=3 kept=1 dropped=2" in logs
+    assert "reasons=quote_not_found:1,schema:1" in logs
+    assert "LLM 호출 실패 documentId=3001 part=1/1 attempt=1 kind=unexpected" in logs
+    assert "errorType=RuntimeError" in logs
+    assert f"model=fake-model effort=none promptVersion={PROMPT_VERSION}" in logs
+    assert "units=2 failed=1 notStarted=0 extracted=3 kept=1 dropped=2" in logs
+    assert "complete=False" in logs
+    for text in ("3학년 이상", "원문에 없는", "여학생", "지원 자격", secret_description):
+        assert text not in logs
+
+
+def test_failure_log_has_kind_and_status(caplog):
+    llm = FakeLlmClient([llm_error(LlmErrorKind.RATE_LIMIT, 429), [GRADE]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input())
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "kind=rate_limit status=429 errorType=FakeError" in logs
+    assert "willRetry=True" in logs
+    assert "attempt=2" in logs
+
+
+def test_skipped_call_is_logged(caplog):
+    clock = FakeClock()
+    started_at = clock()
+    clock.advance(NEW_CALL_CUTOFF_SECONDS + 1.5)
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(FakeLlmClient(), clock)(body_input(started_at=started_at))
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "LLM 호출 생략 documentId=- part=1/1 attempt=1 reason=time_budget" in logs
+    assert "elapsedSeconds=81.500" in logs
+    assert "notStarted=1" in logs

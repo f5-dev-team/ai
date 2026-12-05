@@ -109,6 +109,8 @@ class AnalysisInput:
     # 본문이 있으면 맨 앞, 그다음 요청 순서대로 첨부
     sources: tuple[SourceDocument, ...]
     skipped: tuple[SkippedDocument, ...]
+    # 입력을 읽기 시작한 시각(SourceLoader의 clock 기준). 조건 추출이 남은 시간을 셀 때 쓴다.
+    started_at: float
 
 
 class ObjectStore(Protocol):
@@ -191,6 +193,7 @@ class SourceLoader:
             scholarship_version=request.scholarship_version,
             sources=tuple(sources),
             skipped=tuple(skipped),
+            started_at=started,
         )
 
     def _load_attachment(

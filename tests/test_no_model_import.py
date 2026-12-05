@@ -1,4 +1,5 @@
 """서버 기동과 요청 처리 중에 분류 모델(torch, transformers)을 import하지 않는지 확인한다.
+mock 제공자일 때는 openai SDK도 import하지 않는다.
 
 pytest 프로세스에는 다른 테스트가 import한 모듈이 섞일 수 있어서, 새 Python 프로세스에서 확인한다.
 """
@@ -52,8 +53,11 @@ SCRIPT = textwrap.dedent(
         "sourceText": "본문",
         "documents": [],
     }
+    #    LLM_PROVIDER=mock이라 LLM을 부르지 않고 "조건 0개, 추출 미완료"로 끝난다
     result = run(main.app, body_only)
     assert result["processingStatus"] == "COMPLETED", result
+    assert result["requirementsComplete"] is False, result
+    assert result["requirements"] == [], result
     assert created == [], f"S3 client created: {created}"
 
     # 2) PDF 첨부를 실제로 읽는 요청(가짜 S3)
@@ -67,9 +71,15 @@ SCRIPT = textwrap.dedent(
         assert result["processingStatus"] == "COMPLETED", result
         assert len(store.calls) == 1
 
+    # mock 제공자에서는 openai SDK도 불러오지 않는다(SDK는 첫 실제 호출 때 import한다).
     loaded = [
         name
-        for name in ("torch", "transformers", "src.service.modules.classification.classifier")
+        for name in (
+            "torch",
+            "transformers",
+            "src.service.modules.classification.classifier",
+            "openai",
+        )
         if name in sys.modules
     ]
     print("loaded:", loaded)
@@ -79,7 +89,10 @@ SCRIPT = textwrap.dedent(
 
 
 def test_server_path_does_not_import_model_or_create_s3_client_early():
-    env = dict(os.environ, PYTHON_DOTENV_DISABLED="1", PYTHONIOENCODING="utf-8")
+    env = dict(
+        os.environ, PYTHON_DOTENV_DISABLED="1", PYTHONIOENCODING="utf-8", LLM_PROVIDER="mock"
+    )
+    env.pop("OPENAI_API_KEY", None)
 
     completed = subprocess.run(
         [sys.executable, "-c", SCRIPT],
