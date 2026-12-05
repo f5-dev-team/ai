@@ -11,6 +11,14 @@ from pathlib import Path
 import pymupdf
 from botocore.exceptions import ClientError
 
+from src.service.modules.document_analysis.sources import (
+    AnalysisInput,
+    SkippedDocument,
+    SourceDocument,
+    SourceKind,
+    SourcePage,
+)
+
 
 class FakeStore:
     """objectKey → 로컬 파일 또는 예외. 다운로드 호출을 기록한다."""
@@ -40,6 +48,37 @@ class FakeStore:
 
 def client_error(code: str) -> ClientError:
     return ClientError({"Error": {"Code": code, "Message": "fake"}}, "HeadObject")
+
+
+def body_source(text: str) -> SourceDocument:
+    return SourceDocument(None, SourceKind.BODY, (SourcePage(None, text),))
+
+
+def pdf_source(document_id: str, pages: list[str]) -> SourceDocument:
+    """파일 없이 만드는 PDF 출처. 페이지 번호는 1부터."""
+    return SourceDocument(
+        document_id,
+        SourceKind.PDF,
+        tuple(SourcePage(number, text) for number, text in enumerate(pages, start=1)),
+    )
+
+
+def hwp_source(document_id: str, text: str) -> SourceDocument:
+    return SourceDocument(document_id, SourceKind.HWP, (SourcePage(None, text),))
+
+
+def make_input(
+    *sources: SourceDocument,
+    skipped: tuple[SkippedDocument, ...] = (),
+    started_at: float = 1000.0,
+) -> AnalysisInput:
+    return AnalysisInput(
+        scholarship_id="1001",
+        scholarship_version=2,
+        sources=tuple(sources),
+        skipped=skipped,
+        started_at=started_at,
+    )
 
 
 def make_pdf(path: Path, pages: list[str]) -> Path:
