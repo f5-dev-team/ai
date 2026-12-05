@@ -56,6 +56,7 @@ class SourceKind(StrEnum):
 class SkipReason(StrEnum):
     UNSUPPORTED_TYPE = "UNSUPPORTED_TYPE"
     STORAGE_NOT_CONFIGURED = "STORAGE_NOT_CONFIGURED"
+    STORAGE_UNAVAILABLE = "STORAGE_UNAVAILABLE"
     TIME_BUDGET_EXCEEDED = "TIME_BUDGET_EXCEEDED"
     DOWNLOAD_FAILED = "DOWNLOAD_FAILED"
     PARSE_FAILED = "PARSE_FAILED"
@@ -117,6 +118,16 @@ class ObjectStore(Protocol):
 ParsePagesFn = Callable[[Path], list[tuple[int | None, str]]]
 
 
+@dataclass
+class _RequestContext:
+    """요청 하나를 읽는 동안만 쓰는 상태."""
+
+    workdir: Path
+    started: float
+    # 저장소를 만들지 못한 오류 유형. 이 요청의 남은 첨부는 다시 시도하지 않고 건너뛴다.
+    store_error: str | None = None
+
+
 class SourceLoader:
     def __init__(
         self,
@@ -155,9 +166,10 @@ class SourceLoader:
             with tempfile.TemporaryDirectory(
                 prefix="doc-analysis-", dir=self._temp_root
             ) as workdir:
+                context = _RequestContext(workdir=Path(workdir), started=started)
                 for index, document in enumerate(request.documents):
                     result = self._load_attachment(
-                        index, document.document_id, document.object_key, Path(workdir), started
+                        index, document.document_id, document.object_key, context
                     )
                     if isinstance(result, SourceDocument):
                         sources.append(result)
@@ -186,26 +198,25 @@ class SourceLoader:
         index: int,
         document_id: str,
         object_key: str,
-        workdir: Path,
-        started: float,
+        context: _RequestContext,
     ) -> SourceDocument | SkippedDocument:
         suffix = PurePosixPath(object_key).suffix.lower()
         kind = _KIND_BY_SUFFIX.get(suffix)
         if kind is None:
             return self._skip(document_id, SkipReason.UNSUPPORTED_TYPE)
 
-        elapsed = self._clock() - started
+        elapsed = self._clock() - context.started
         if elapsed >= self._time_budget_seconds:
             return self._skip(
                 document_id, SkipReason.TIME_BUDGET_EXCEEDED, elapsed_seconds=elapsed
             )
 
-        store = self._get_store()
-        if store is None:
-            return self._skip(document_id, SkipReason.STORAGE_NOT_CONFIGURED)
+        store = self._get_store(document_id, context)
+        if isinstance(store, SkippedDocument):
+            return store
 
         # 파일 이름에 objectKey를 쓰지 않는다. HWP 라이브러리가 경로를 로그에 남긴다.
-        destination = workdir / f"{index}{suffix}"
+        destination = context.workdir / f"{index}{suffix}"
         download_started = self._clock()
         try:
             store.download_file(object_key, destination)
@@ -253,17 +264,36 @@ class SourceLoader:
         )
         return source
 
-    def _get_store(self) -> ObjectStore | None:
+    def _get_store(
+        self, document_id: str, context: _RequestContext
+    ) -> ObjectStore | SkippedDocument:
+        """저장소를 돌려준다. 만들 수 없으면 이 첨부를 건너뛴 결과를 돌려준다."""
         if self._store is not None:
             return self._store
         if self._storage_not_configured:
-            return None
+            return self._skip(document_id, SkipReason.STORAGE_NOT_CONFIGURED)
+        if context.store_error is not None:
+            return self._skip(
+                document_id, SkipReason.STORAGE_UNAVAILABLE, error_type=context.store_error
+            )
         try:
             self._store = self._store_factory()
         except StorageNotConfiguredError:
+            # 설정 값이라 서버를 다시 띄우기 전에는 바뀌지 않는다. 프로세스 동안 기억한다.
             self._storage_not_configured = True
             logger.warning("S3_BUCKET_NAME이 설정되지 않아 첨부를 읽지 않음")
-            return None
+            return self._skip(document_id, SkipReason.STORAGE_NOT_CONFIGURED)
+        except Exception as exc:  # client 생성 오류 등. 본문과 앞서 읽은 출처는 유지한다
+            # 일시적일 수 있어 이 요청 안에서만 기억한다. 다음 요청은 다시 시도한다.
+            # 메시지에는 설정 값이 섞일 수 있어 오류 유형만 남긴다.
+            context.store_error = _error_type(exc)
+            logger.warning(
+                "S3 저장소를 만들지 못해 이 요청의 첨부를 읽지 않음 errorType=%s",
+                context.store_error,
+            )
+            return self._skip(
+                document_id, SkipReason.STORAGE_UNAVAILABLE, error_type=context.store_error
+            )
         return self._store
 
     @staticmethod

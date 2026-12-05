@@ -136,6 +136,17 @@ def test_api_returns_completed_empty_when_attachment_was_read(make_client, tmp_p
     assert result["requirements"] == []
 
 
+def test_store_creation_error_still_completes_when_body_exists(tmp_path):
+    def broken_factory():
+        raise RuntimeError("client 생성 실패")
+
+    analyzer = SourceAnalyzer(SourceLoader(broken_factory, temp_root=tmp_path))
+
+    output = analyzer(make_request(BODY, [("3001", "k/a.pdf")]))
+
+    assert output == AnalysisOutput(requirements_complete=False, requirements=[])
+
+
 def test_skipped_document_forces_requirements_complete_false(tmp_path):
     def extract_claims_complete(analysis_input: AnalysisInput) -> AnalysisOutput:
         return AnalysisOutput(requirements_complete=True, requirements=[])

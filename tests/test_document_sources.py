@@ -196,6 +196,70 @@ def test_missing_bucket_skips_every_attachment_and_warns_once(temp_root, caplog)
     assert sum("S3_BUCKET_NAME이 설정되지 않아" in record.message for record in caplog.records) == 1
 
 
+class FlakyFactory:
+    """처음 failures번은 예외를 내고, 그 뒤로는 저장소를 돌려준다."""
+
+    def __init__(self, store: FakeStore, failures: int) -> None:
+        self.store = store
+        self.failures = failures
+        self.calls = 0
+
+    def __call__(self) -> FakeStore:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError("client 생성 실패 secret-endpoint-value")
+        return self.store
+
+
+def test_store_error_skips_attachments_keeps_body_and_logs_only_error_type(
+    files, temp_root, caplog
+):
+    pdf = make_pdf(files / "a.pdf", ["text"])
+    factory = FlakyFactory(FakeStore({"k/1.pdf": pdf}), failures=1)
+    loader = SourceLoader(factory, temp_root=temp_root)
+
+    with caplog.at_level(logging.INFO):
+        result = loader.load(
+            make_request(BODY, [("0", "k/0.docx"), ("1", "k/1.pdf"), ("2", "k/2.hwp")])
+        )
+
+    assert [source.kind for source in result.sources] == [SourceKind.BODY]
+    assert result.skipped == (
+        SkippedDocument("0", SkipReason.UNSUPPORTED_TYPE),
+        SkippedDocument("1", SkipReason.STORAGE_UNAVAILABLE, "RuntimeError"),
+        SkippedDocument("2", SkipReason.STORAGE_UNAVAILABLE, "RuntimeError"),
+    )
+    log = "\n".join(record.getMessage() for record in caplog.records)
+    assert "errorType=RuntimeError" in log
+    assert "secret-endpoint-value" not in log
+    assert list(temp_root.iterdir()) == []
+
+
+def test_store_error_is_not_retried_within_the_same_request(files, temp_root):
+    factory = FlakyFactory(FakeStore(), failures=10)
+    loader = SourceLoader(factory, temp_root=temp_root)
+
+    loader.load(make_request(None, [("1", "k/1.pdf"), ("2", "k/2.pdf"), ("3", "k/3.hwp")]))
+
+    assert factory.calls == 1
+
+
+def test_store_error_is_retried_on_the_next_request(files, temp_root):
+    pdf = make_pdf(files / "a.pdf", ["text"])
+    store = FakeStore({"k/1.pdf": pdf})
+    factory = FlakyFactory(store, failures=1)
+    loader = SourceLoader(factory, temp_root=temp_root)
+    request = make_request(None, [("1", "k/1.pdf")])
+
+    first = loader.load(request)
+    second = loader.load(request)
+
+    assert first.skipped == (SkippedDocument("1", SkipReason.STORAGE_UNAVAILABLE, "RuntimeError"),)
+    assert [source.document_id for source in second.sources] == ["1"]
+    assert second.skipped == ()
+    assert factory.calls == 2
+
+
 def test_time_budget_exceeded_skips_remaining_attachments_without_download(files, temp_root):
     clock = FakeClock()
     pdf = make_pdf(files / "a.pdf", ["text"])
