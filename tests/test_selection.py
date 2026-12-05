@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 from src.service.modules.document_analysis.selection import (
     MAX_CHARS_PER_CALL,
     ExtractionUnit,
@@ -116,3 +118,10 @@ def test_sources_are_split_independently():
         ("3001", 2, 3),
         ("3001", 3, 3),
     ]
+
+
+@pytest.mark.parametrize("max_chars", [0, -1])
+def test_non_positive_max_chars_is_rejected(max_chars):
+    # 0 이하이면 자르기가 텍스트를 줄이지 못해 끝나지 않는다(PR #13 리뷰).
+    with pytest.raises(ValueError):
+        select_all_sources(make_input(body_source("본문 내용")), max_chars=max_chars)

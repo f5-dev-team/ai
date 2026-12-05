@@ -85,6 +85,7 @@ class DropReason(StrEnum):
     SCHEMA = "schema"
     QUOTE_EMPTY = "quote_empty"
     QUOTE_NOT_FOUND = "quote_not_found"
+    DESCRIPTION_EMPTY = "description_empty"
 
 
 class _UnitStatus(StrEnum):
@@ -385,6 +386,10 @@ def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:
 
     if not normalize_whitespace(condition.source_quote):
         return DropReason.QUOTE_EMPTY
+    if not condition.description.strip():
+        # 계약 검증기와 같은 규칙(contract_validator의 description 검사). 여기서 미리 빼야
+        # 중복 제거가 빈 사본을 남기고 정상 사본을 버리는 일이 없다.
+        return DropReason.DESCRIPTION_EMPTY
     match = index.locate(condition.source_quote)
     if match is None:
         return DropReason.QUOTE_NOT_FOUND
@@ -456,7 +461,7 @@ def _whole_float_to_int(value: object) -> object:
 
 
 def _remove_duplicates(requirements: list[Requirement]) -> list[Requirement]:
-    """구조가 같은 조건은 앞의 것(본문 우선)만 남긴다. TEXT는 인용문까지 같아야 중복이다."""
+    """구조와 인용문이 모두 같은 조건은 앞의 것(본문 우선)만 남긴다."""
     seen: set[tuple[object, ...]] = set()
     unique: list[Requirement] = []
     for requirement in requirements:
@@ -469,8 +474,9 @@ def _remove_duplicates(requirements: list[Requirement]) -> list[Requirement]:
 
 
 def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
-    if requirement.operator == "TEXT":
-        return (requirement.field, "TEXT", requirement.required, requirement.source_quote)
+    # 연도·학기("2026년 1학기"), 거주 기간("2년 이상")처럼 값에 담기지 않는 단서는 인용문에만 있다.
+    # 그래서 operator와 관계없이 인용문(공백을 정리한 것)까지 같아야 같은 조건으로 본다.
+    # 같은 조건이 두 번 남는 것은 판정에 영향이 없지만, 다른 조건을 잃으면 학생이 놓친다.
     value = requirement.expected_value
     if type(value) is list:
         # ["ENROLLED", "ON_LEAVE"]와 ["ON_LEAVE", "ENROLLED"]는 같은 조건이다.
@@ -484,6 +490,7 @@ def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
         requirement.required,
         value_key,
         json.dumps(requirement.gpa_scale),
+        requirement.source_quote,
     )
 
 

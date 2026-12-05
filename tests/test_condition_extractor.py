@@ -198,6 +198,33 @@ def test_bad_condition_is_dropped_and_the_rest_is_kept_incomplete(bad_item):
     assert output.requirements_complete is False
 
 
+@pytest.mark.parametrize("description", ["", "  \n\t "], ids=["빈 문자열", "공백뿐"])
+def test_blank_description_is_dropped_with_its_own_reason(description, caplog):
+    llm = FakeLlmClient([[{**GRADE, "description": description}, GPA]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input())
+
+    assert [r.field for r in output.requirements] == ["previousSemesterGpa"]
+    assert output.requirements_complete is False
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "extracted=2 kept=1 dropped=1" in logs
+    assert "reasons=description_empty:1" in logs
+
+
+def test_blank_description_copy_does_not_push_out_the_valid_duplicate():
+    # PR #13 리뷰: 빈 설명 사본이 먼저 와도 정상 사본이 남아야 한다.
+    llm = FakeLlmClient([[{**GRADE, "description": " "}, GRADE]])
+
+    output = make_extractor(llm)(body_input())
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    assert [(r.field, r.description) for r in output.requirements] == [("grade", "3학년 이상")]
+    assert checked.rejected == []
+    # 빈 사본은 빠진 조건으로 센다.
+    assert output.requirements_complete is False
+
+
 def test_skipped_attachment_makes_result_incomplete():
     skipped = (SkippedDocument("3001", SkipReason.DOWNLOAD_FAILED, "404"),)
 
@@ -672,13 +699,14 @@ def test_cleared_text_values_are_counted_in_the_log_separately_from_dropped(capl
     assert "dropped=0 downgraded=0 textCleared=1 gpaScaleCleared=0 deduped=0 complete=True" in logs
 
 
-def test_same_structure_from_two_sources_keeps_the_body_one():
+def test_same_condition_from_body_and_attachment_keeps_the_body_one():
     llm = FakeLlmClient(
         by_marker={
             "지원 자격:": [[GRADE, cond("휴학생은 복학 예정자에 한함", "enrollmentStatus")]],
             "장학생 선발 공고": [
                 [
-                    cond("지원 자격 3학년 이상", "grade", "GTE", 3),
+                    # PDF 1쪽에도 "3학년 이상"이 그대로 있다.
+                    cond("3학년 이상", "grade", "GTE", 3),
                     cond("여학생", "gender", "EQ", "FEMALE"),
                 ]
             ],
@@ -696,12 +724,60 @@ def test_same_structure_from_two_sources_keeps_the_body_one():
     assert output.requirements_complete is True
 
 
+def test_same_structure_with_a_different_quote_is_kept_from_both_sources():
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [[GRADE]],
+            "장학생 선발 공고": [[cond("지원 자격 3학년 이상", "grade", "GTE", 3)]],
+        }
+    )
+
+    output = make_extractor(llm)(make_input(body_source(BODY), pdf_source("3001", PDF_PAGES)))
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("3학년 이상", None),
+        ("지원 자격 3학년 이상", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
+QUALIFIED = (
+    "지원 자격: 2026년 1학기 학자금 지원구간 8구간 이하. 2026년 2학기 학자금 지원구간 8구간 이하. "
+    "경주시에 1년 이상 주민등록이 되어 있는 자. 경주시에 2년 이상 주민등록이 되어 있는 자."
+)
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            cond("2026년 1학기 학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8),
+            cond("2026년 2학기 학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8),
+            id="소득 구간 학기가 다름",
+        ),
+        pytest.param(
+            cond("경주시에 1년 이상 주민등록이 되어 있는 자", "residenceAddress", "EQ", "경주시"),
+            cond("경주시에 2년 이상 주민등록이 되어 있는 자", "residenceAddress", "EQ", "경주시"),
+            id="거주 기간이 다름",
+        ),
+    ],
+)
+def test_conditions_that_differ_only_by_a_qualifier_in_the_quote_are_both_kept(first, second):
+    # PR #13 리뷰: 연도·학기·거주 기간은 값에 담기지 않고 인용문에만 있다.
+    output = make_extractor(FakeLlmClient([[first, second]]))(body_input(QUALIFIED))
+
+    assert [r.source_quote for r in output.requirements] == [
+        first["sourceQuote"],
+        second["sourceQuote"],
+    ]
+    assert output.requirements_complete is True
+
+
 @pytest.mark.parametrize(
     ("first", "second", "kept"),
     [
         pytest.param(
             cond("재학생", "enrollmentStatus", "IN", ["ENROLLED", "ON_LEAVE"]),
-            cond("휴학생", "enrollmentStatus", "IN", ["ON_LEAVE", "ENROLLED"]),
+            cond("재학생", "enrollmentStatus", "IN", ["ON_LEAVE", "ENROLLED"]),
             1,
             id="배열 순서만 다름",
         ),
@@ -709,31 +785,37 @@ def test_same_structure_from_two_sources_keeps_the_body_one():
         pytest.param(cond("재학생"), cond("휴학생"), 2, id="TEXT, 인용문 다름"),
         pytest.param(
             cond("3학년 이상", "grade", "GTE", 3),
-            cond("재학생", "grade", "GTE", 4),
+            cond("재학생", "grade", "GTE", 3),
+            2,
+            id="구조 같음, 인용문 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상", "grade", "GTE", 4),
             2,
             id="값 다름",
         ),
         pytest.param(
             cond("3학년 이상", "grade", "GTE", 3),
-            cond("재학생", "grade", "EQ", 3),
+            cond("3학년 이상", "grade", "EQ", 3),
             2,
             id="operator 다름",
         ),
         pytest.param(
             cond("3학년 이상", "grade", "GTE", 3),
-            cond("재학생", "grade", "GTE", 3, required=False),
+            cond("3학년 이상", "grade", "GTE", 3, required=False),
             2,
             id="required 다름",
         ),
         pytest.param(
             cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
-            cond("재학생", "cumulativeGpa", "GTE", 3.5),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5),
             2,
             id="gpaScale 다름",
         ),
         pytest.param(
             cond("3학년 이상", "incomeBracket", "EQ", 3),
-            cond("재학생", "incomeBracket", "EQ", "3"),
+            cond("3학년 이상", "incomeBracket", "EQ", "3"),
             2,
             id='3과 "3"은 다른 값',
         ),

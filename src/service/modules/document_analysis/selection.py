@@ -36,6 +36,9 @@ def select_all_sources(
     analysis_input: AnalysisInput, max_chars: int = MAX_CHARS_PER_CALL
 ) -> list[ExtractionUnit]:
     """출처 전체를 그대로 넘긴다. 출처 순서(본문, 첨부 순)와 조각 순서를 지킨다."""
+    if max_chars <= 0:
+        # 0 이하이면 _split_text가 텍스트를 줄이지 못해 끝나지 않는다.
+        raise ValueError(f"max_chars는 1 이상이어야 합니다: {max_chars}")
     units: list[ExtractionUnit] = []
     for source in analysis_input.sources:
         texts = _split_source(source, max_chars)
