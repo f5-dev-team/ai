@@ -1,17 +1,25 @@
 """SourceAnalyzer: 출처를 읽은 결과에 따라 COMPLETED/FAILED가 Backend 계약대로 나가는지 확인한다."""
 
+import logging
 from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from src.common import config
 from src.service.main import create_app
 from src.service.modules.document_analysis.analyzer import (
     AnalysisOutput,
     NoUsableSourceError,
     SourceAnalyzer,
+    build_default_analyzer,
 )
+from src.service.modules.document_analysis.extractor import (
+    ConditionExtractionError,
+    ConditionExtractor,
+)
+from src.service.modules.document_analysis.llm import LlmErrorKind
 from src.service.modules.document_analysis.schemas import (
     AnalysisDocument,
     DocumentAnalysisRequest,
@@ -20,9 +28,11 @@ from src.service.modules.document_analysis.schemas import (
 from src.service.modules.document_analysis.sources import AnalysisInput, SourceKind, SourceLoader
 from tests.contract_json import assert_same_json, load_fixture
 from tests.fakes import WAIT_SECONDS
+from tests.llm_fakes import FakeLlmClient, cond, llm_error
 from tests.source_fakes import FakeStore, make_pdf
 
 URL = "/api/ai/document-analyses"
+ANALYZER_LOGGER = "src.service.modules.document_analysis.analyzer"
 BODY = "지원 자격: 직전 학기 평점 4.5 만점 기준 3.5 이상"
 # 요청 fixture의 첨부 objectKey(가짜 값)
 FIXTURE_KEY = load_fixture("document_analysis_request.json")["documents"][0]["objectKey"]
@@ -158,6 +168,152 @@ def test_skipped_document_forces_requirements_complete_false(tmp_path):
 
     assert with_skip.requirements_complete is False
     assert without_skip.requirements_complete is True
+
+
+def test_api_returns_extracted_conditions_in_contract_form(make_client, tmp_path):
+    pdf = make_pdf(tmp_path / "a.pdf", ["Notice", "Eligibility: GPA 3.5 or higher"])
+    llm = FakeLlmClient(
+        by_marker={
+            "지원 자격:": [
+                [
+                    cond(
+                        "직전 학기 평점 4.5 만점 기준 3.5 이상",
+                        "previousSemesterGpa",
+                        "GTE",
+                        3.5,
+                        scale=4.5,
+                        description="직전 학기 평점 3.5 이상(4.5 만점)",
+                    )
+                ]
+            ],
+            "Eligibility": [[cond("GPA 3.5 or higher", "other", "TEXT", description="성적 기준")]],
+        }
+    )
+    analyzer = analyzer_with(FakeStore({FIXTURE_KEY: pdf}), tmp_path, ConditionExtractor(llm))
+    client = make_client(analyzer)
+    body = load_fixture("document_analysis_request.json")
+    body["sourceText"] = BODY
+
+    result = run_request(client, body)
+
+    assert_same_json(
+        result,
+        {
+            "analysisId": result["analysisId"],
+            "scholarshipId": "1001",
+            "scholarshipVersion": 2,
+            "processingStatus": "COMPLETED",
+            "requirementsComplete": True,
+            "requirements": [
+                {
+                    "field": "previousSemesterGpa",
+                    "operator": "GTE",
+                    "expectedValue": 3.5,
+                    "gpaScale": 4.5,
+                    "required": True,
+                    "description": "직전 학기 평점 3.5 이상(4.5 만점)",
+                    "sourceQuote": "직전 학기 평점 4.5 만점 기준 3.5 이상",
+                    "sourceLocation": None,
+                },
+                {
+                    "field": "other",
+                    "operator": "TEXT",
+                    "expectedValue": None,
+                    "gpaScale": None,
+                    "required": True,
+                    "description": "성적 기준",
+                    "sourceQuote": "GPA 3.5 or higher",
+                    "sourceLocation": {
+                        "documentId": body["documents"][0]["documentId"],
+                        "page": 2,
+                        "section": None,
+                    },
+                },
+            ],
+        },
+    )
+
+
+def test_api_drops_contract_violation_and_reports_incomplete(make_client, tmp_path):
+    llm = FakeLlmClient(
+        [
+            [
+                cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "previousSemesterGpa", "GTE", 3.5),
+                # 인용문은 원문에 있지만 값이 계약 6-3 위반이다(숫자 field에 문자열).
+                cond("지원 자격", "grade", "EQ", "3학년"),
+            ]
+        ]
+    )
+    client = make_client(analyzer_with(FakeStore(), tmp_path, ConditionExtractor(llm)))
+    body = load_fixture("document_analysis_request_text_only.json")
+    body["sourceText"] = BODY
+
+    result = run_request(client, body)
+
+    assert result["processingStatus"] == "COMPLETED"
+    assert result["requirementsComplete"] is False
+    assert [item["field"] for item in result["requirements"]] == ["previousSemesterGpa"]
+
+
+def test_api_returns_failed_when_every_llm_call_failed(make_client, tmp_path):
+    llm = FakeLlmClient([llm_error(LlmErrorKind.TIMEOUT)])
+    client = make_client(analyzer_with(FakeStore(), tmp_path, ConditionExtractor(llm)))
+    body = load_fixture("document_analysis_request_text_only.json")
+    body["sourceText"] = BODY
+
+    result = run_request(client, body)
+
+    assert_same_json(
+        result,
+        {
+            "analysisId": result["analysisId"],
+            "scholarshipId": result["scholarshipId"],
+            "scholarshipVersion": result["scholarshipVersion"],
+            "processingStatus": "FAILED",
+            "requirementsComplete": None,
+            "requirements": None,
+        },
+    )
+
+
+def test_default_analyzer_with_mock_provider_warns_and_is_never_complete(monkeypatch, caplog):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "mock")
+
+    with caplog.at_level(logging.WARNING, logger=ANALYZER_LOGGER):
+        analyzer = build_default_analyzer()
+    output = analyzer(make_request(BODY, []))
+
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == 1
+    assert "LLM_PROVIDER=mock" in warnings[0]
+    assert "requirementsComplete=false" in warnings[0]
+    assert output == AnalysisOutput(requirements_complete=False, requirements=[])
+
+
+@pytest.mark.parametrize("provider", [None, "", "openai"])
+def test_default_analyzer_without_api_key_fails_the_analysis(monkeypatch, caplog, provider):
+    monkeypatch.setattr(config, "LLM_PROVIDER", provider)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)  # 키가 없으면 SDK가 요청 전에 멈춘다
+
+    with caplog.at_level(logging.WARNING, logger=ANALYZER_LOGGER):
+        analyzer = build_default_analyzer()
+
+    assert caplog.records == []  # openai는 정상 설정이라 기동 때 경고가 없다
+    with pytest.raises(ConditionExtractionError):
+        analyzer(make_request(BODY, []))
+
+
+def test_default_analyzer_with_unknown_provider_logs_error_and_fails(monkeypatch, caplog):
+    monkeypatch.setattr(config, "LLM_PROVIDER", "sk-잘못-붙여-넣은-값")
+
+    with caplog.at_level(logging.WARNING, logger=ANALYZER_LOGGER):
+        analyzer = build_default_analyzer()
+
+    (record,) = caplog.records
+    assert record.levelno == logging.ERROR
+    assert "sk-" not in record.getMessage()  # 값은 로그에 남기지 않는다
+    with pytest.raises(ConditionExtractionError):
+        analyzer(make_request(BODY, []))
 
 
 def test_extract_receives_analysis_input_and_its_output_is_returned(tmp_path):

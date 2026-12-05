@@ -2,15 +2,26 @@
 
 분석 함수는 요청을 받아 조건 목록을 돌려주는 동기 함수다.
 서버는 SourceAnalyzer를 쓴다. 요청을 출처별 텍스트(AnalysisInput)로 바꾼 뒤 조건 추출 함수에 넘긴다.
-조건 추출은 아직 없어서 extract_nothing이 "추출 미완료, 조건 0개"를 돌려준다.
+서버의 조건 추출 함수는 LLM을 부르는 ConditionExtractor다(build_default_analyzer).
+extract_nothing은 "추출 미완료, 조건 0개"를 돌려주는 기본값으로, 입력 연결만 볼 때 쓴다.
 """
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
+from src.common import config
 from src.service.modules.document.repository import DocumentRepository
+from src.service.modules.document_analysis.llm import (
+    MOCK_PROVIDER,
+    UnavailableLlmClient,
+    build_llm_client,
+    resolve_provider,
+)
 from src.service.modules.document_analysis.schemas import DocumentAnalysisRequest, Requirement
 from src.service.modules.document_analysis.sources import AnalysisInput, SourceLoader
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -60,5 +71,22 @@ class SourceAnalyzer:
 
 
 def build_default_analyzer() -> SourceAnalyzer:
-    """서버용 분석기. S3 저장소는 첫 첨부를 받을 때 만든다."""
-    return SourceAnalyzer(SourceLoader(store_factory=DocumentRepository))
+    """서버용 분석기. S3 저장소와 LLM SDK는 처음 쓸 때 만든다."""
+    # extractor가 이 모듈의 AnalysisOutput을 import하므로 여기서 import한다(순환 import 방지).
+    from src.service.modules.document_analysis.extractor import ConditionExtractor
+
+    provider = resolve_provider(config.LLM_PROVIDER)
+    llm = build_llm_client(provider, config.LLM_MODEL, config.LLM_REASONING_EFFORT)
+    is_mock = provider == MOCK_PROVIDER
+    if is_mock:
+        logger.warning(
+            "LLM_PROVIDER=mock: LLM을 부르지 않습니다. 조건은 항상 0개이고 "
+            "requirementsComplete=false로 응답합니다. 운영 Backend에 연결하지 마세요"
+        )
+    elif isinstance(llm, UnavailableLlmClient):
+        # 값은 남기지 않는다. 잘못 붙여 넣은 키일 수도 있다.
+        logger.error(
+            "LLM_PROVIDER 값을 알 수 없습니다(openai 또는 mock). 모든 분석이 FAILED로 끝납니다"
+        )
+    extract = ConditionExtractor(llm, always_incomplete=is_mock)
+    return SourceAnalyzer(SourceLoader(store_factory=DocumentRepository), extract)
