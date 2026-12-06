@@ -1,0 +1,368 @@
+"""LLM이 뽑은 조건을 코드로 한 번 더 거른다(프롬프트 규칙을 모델이 어겼을 때의 안전망).
+
+하는 일은 세 종류다.
+- 낮춤: 자동 판정되는 값 조건을 TEXT로 바꾼다. Backend에서는 확인 필요가 된다. 틀려도 확인 필요라
+  넓게 잡는다.
+- 뺌: 자격 조건이 아닌 문장(제출 서류, 절차, 근로 시간 운영)을 뺀다. 진짜 자격을 빼면 그 조건이
+  판정에서 사라지므로 좁게 잡는다.
+- 필수 → 우대: required를 false로 바꾼다. 같은 이유로 좁게 잡는다.
+
+Backend 근거(06e1ce8)
+- enrollmentStatus, gender, grade의 값 조건은 인용문을 보지 않고 값만 비교한다
+  (AnalysisResultEvaluator.compareExact).
+- 계약에는 부정 operator가 없다.
+- 인용문이 수급·차상위 한 낱말인 TEXT 조건은 자동 판정된다(IncomeRule.SPECIAL_TARGET).
+  나열에서 한 낱말만 뽑힌 조건을 합치는 규칙은 두지 않는다. 인용문이 원문의 어느 자리에서
+  나왔는지 모르면 다른 자리의 나열과 잘못 합칠 수 있다. 프롬프트 규칙에만 맡긴다.
+
+이 모듈은 순수 함수만 둔다. 로그를 남기지 않고 입력을 고치지 않는다.
+"""
+
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+
+from src.service.modules.document_analysis.schemas import Requirement
+
+
+class Rule(StrEnum):
+    # 뺌
+    PROCEDURE = "procedure"
+    GENDER_ALL = "gender_all"
+    WORK_HOURS = "work_hours"
+    # 낮춤(값 조건 → TEXT)
+    PROCEDURE_MIXED = "procedure_mixed"
+    EXCLUSION = "exclusion"
+    ENROLLMENT_QUALIFIER = "enrollment_qualifier"
+    DEPARTMENT_ONLY = "department_only"
+    PREFERENCE_MIXED = "preference_mixed"
+    INCOME_RANGE = "income_range"
+    NOT_VOLUNTEER = "not_volunteer"
+    # 필수 → 우대
+    PREFERENCE = "preference"
+    # 표기만
+    GRADE_RANGE = "grade_range"
+    EXCLUSION_DESCRIPTION = "exclusion_description"
+    # 공고 단위(조건 여러 개를 함께 본다)
+    CONFLICTING_VALUES = "conflicting_values"
+    VALUE_LIST = "value_list"
+
+
+@dataclass(frozen=True)
+class Refined:
+    # 뺀 조건이면 None
+    requirement: Requirement | None
+    # 적용된 규칙 이름. 아무것도 걸리지 않았으면 비어 있다.
+    rules: tuple[Rule, ...] = ()
+
+
+@dataclass(frozen=True)
+class GroupRefined:
+    requirements: list[Requirement]
+    # 입력 조건과 같은 순서. 그 조건에 걸린 공고 단위 규칙(없으면 None)
+    applied: tuple[Rule | None, ...]
+
+
+# 학생이 값을 하나만 갖는 field. 값이 다른 EQ 필수 조건 둘을 동시에 통과할 수 없다.
+_SINGLE_VALUE_FIELDS = ("residenceAddress", "department", "grade", "enrollmentStatus", "gender")
+# 한 출처에서 값이 이만큼 나열되면 목록(국가·학교·학과 표)으로 보고 조건 하나로 합친다.
+VALUE_LIST_MIN = 5
+
+
+_TRAILING = re.compile(r"[\s.。;:,)\]】〕]+$")
+
+# 절차 행위로 끝나는 문장: "…제출", "…제출하여야 합니다", "…신청 가능", "…개별 통보 예정"
+_PROCEDURE_TAIL = re.compile(
+    r"(?:제출|발급|서명|날인|첨부|작성|접수|신청|참석|실시|진행|발표|통보|안내|공지|문의|준수"
+    r"|지급|입금|반납|환수)"
+    r"[\s하해할함합됩되됨여야시기바랍람니다한것임요망필수예정가능음을]*$"
+)
+# 안내 항목의 제목으로 시작하는 문장: "제출 서류: …", "선발 결과 …"
+_PROCEDURE_HEAD = re.compile(
+    r"^(?:제출\s*서류|구비\s*서류|신청\s*(?:방법|기간|절차)|접수\s*(?:방법|기간|처)"
+    r"|선발\s*(?:결과|절차|일정|인원)|합격자\s*발표|문의처?|유의\s*사항"
+    r"|지급\s*(?:방법|시기|횟수|일|액)|장학\s*금액)\s*[:：]?"
+)
+# 근로 수칙
+_CONDUCT = re.compile(r"금지|환수|출근부|근로\s*일지|근로\s*수칙|무단\s*결근|근무\s*태도")
+# 서류 이름. "재학증명서", "소득분위 확인서", "외국인등록증"의 재학·소득분위·외국인은 자격을
+# 말하는 것이 아니다.
+_DOCUMENT = re.compile(
+    r"(?:(?:소득\s*(?:분위|구간)|학자금\s*지원\s*구간|주민등록|가족\s*관계|재학|휴학|성적|졸업"
+    r"|수급자?|차상위\s*(?:계층)?|장애인?|건강\s*보험료?|추천|통장|외국인)\s*)?"
+    r"[^\s,()]*(?:증명서|확인서|등본|초본|신청서|동의서|서약서|추천서|계획서|소개서|명세서|통지서"
+    r"|납부서|원서|학생증|신분증|등록증|사본|원본|서류|증빙|양식|서식)[^\s,()]*"
+)
+# 자격을 말하는 표지. 하나라도 있으면 절차 문장으로 보지 않는다(뺌은 좁게).
+_QUALIFICATION = re.compile(
+    r"이상|이하|미만|초과|이내|[인한된는은]\s*자(?![가-힣])|(?<=[가-힣])학생|신입생|편입생|복학생"
+    r"|본교|재적|재학|휴학|졸업|수료|학년|평점|학점|성적|구간|분위|수급|차상위|저소득|거주"
+    r"|주민등록|주소|추천|국가장학금|한국장학재단|만\s*\d+\s*세|학과(?!장)|전공|소득|가구|가정|자녀"
+    r"|장애|보훈|유공|다문화|수혜|중복|이중|제외|불가|없"
+    # 국적, 그리고 "대한민국 국적자만 신청 가능"처럼 "…만 신청·지원 가능"으로 대상을 한정하는 말.
+    # "온라인으로만 신청 가능", "홈페이지에서만", "12일까지만"은 방법·장소·기한이라 뺀다.
+    r"|국적|내국인|외국인|(?<![로서지])만\s*(?:신청|지원)(?:이|가)?\s*(?:가능|할\s*수)"
+    # 수혜·선발 자격을 잃은 사람을 가르는 말: "영구탈락자", "탈락한 자가 … 신청 가능"
+    r"|탈락"
+)
+# 값 조건에 섞인 절차 표지
+_PROCEDURE_ACTION = re.compile(r"제출|발급|서명|날인|첨부|면접")
+
+# 근로·근무 시간: "주 18시간 근로", "근로 시간은 주 20시간 이내"
+_WORK_HOURS = re.compile(
+    r"(?:근로|근무)[^.]{0,20}\d+\s*시간|\d+\s*시간[^.]{0,20}(?:근로|근무)|(?:근로|근무)\s*시간"
+)
+_WORK = re.compile(r"근로|근무")
+_PERSON_TAIL = re.compile(r"(?:자|학생)$")
+# 지원자가 그만큼 일할 수 있어야 한다는 말: "주 18시간 이상 근로 가능", "근로 배정 가능자",
+# "근무할 수 있는"
+_WORK_AVAILABLE = re.compile(
+    r"(?:근로|근무)(?:\s*배정)?(?:가|이)?\s*가능|(?:근로|근무)\s*할\s*수\s*있"
+)
+# 일하는 시간의 상한이나 기간별 시간을 정하는 말. 운영 규칙이다: "1일 최대 8시간",
+# "주 20시간 이내", "월 80시간". "월 40시간 이상"은 지원자가 채워야 하는 시간이라 뺀다.
+_WORK_LIMIT = re.compile(
+    r"최대|\d+\s*시간\s*(?:이내|이하|미만|까지|한도)"
+    r"|(?<![가-힣])(?:1\s*일|일|매일|월|매월|학기당)\s*\d+\s*시간(?!\s*이상)"
+)
+
+_GENDER_ALL_QUOTE = re.compile(
+    r"남\s*(?:성|자)?\s*(?:또는|혹은|및|[,/·ㆍ])\s*여|남\s*녀\s*(?:무관|불문|모두|공통)"
+    r"|성별\s*(?:무관|불문|제한\s*없)"
+)
+
+_EXCLUSION = re.compile(r"제외|불가|수\s*없|선발하지\s*않|지원하지\s*못|대상이?\s*아님")
+_NEGATIVE = re.compile(r"제외|불가|없|않|아닌|아님|못")
+# 제외 표지가 어느 절에 붙었는지 가르는 경계: 괄호, 쉼표, "단", "다만"
+_CLAUSE_BREAK = re.compile(r"[(（\[,，;]|(?<![가-힣])단[,\s]|다만")
+_STATUS_WORDS = {"ENROLLED": "재학", "ON_LEAVE": "휴학", "GRADUATED": "졸업"}
+_GENDER_WORDS = {"MALE": "남", "FEMALE": "여"}
+
+# 학적 낱말에 붙어 지원 대상을 더 좁히는 말. 재학생이라는 값만으로는 뜻이 달라진다.
+_ENROLLMENT_QUALIFIER = re.compile(
+    r"장애|특성화고|고등학생|고교생|고등학교|방송\s*[·ㆍ・]?\s*통신|사이버\s*대|대학원|유학생|외국인"
+    r"|편입|신입|졸업\s*예정|수료|초과\s*학기"
+)
+_DEPARTMENT_ONLY = re.compile(r"만\s*(?:선발|지원|모집|신청|가능|근로)")
+
+# "평가점수"의 "가점"은 우대가 아니다.
+_PREFERENCE = re.compile(
+    r"우대|우선\s*(?:선발|지원|선정|순위|배정)|우선적|가산점|(?<![가-힣])가점|배점"
+)
+
+_RANGE_MARK = r"\s*[~∼～\-–]\s*"
+_INCOME_RANGE = re.compile(rf"\d+\s*(?:구간|분위)?{_RANGE_MARK}\d+\s*(?:구간|분위)")
+
+
+def refine(requirement: Requirement) -> Refined:
+    """조건 하나를 그대로 두거나, 고치거나, 뺀다. 그 조건의 인용문·설명·값만 본다."""
+    quote = requirement.source_quote or ""
+    rules: list[Rule] = []
+
+    # 1. 뺌
+    if _is_gender_for_everyone(requirement, quote):
+        return Refined(None, (Rule.GENDER_ALL,))
+    if "봉사" not in quote and _WORK_HOURS.search(quote) and not _is_work_qualification(quote):
+        return Refined(None, (Rule.WORK_HOURS,))
+    if _is_procedure_only(quote):
+        return Refined(None, (Rule.PROCEDURE,))
+    if requirement.field == "volunteerHours" and "봉사" not in quote:
+        if _WORK.search(quote) and not _is_work_qualification(quote):
+            return Refined(None, (Rule.WORK_HOURS,))
+        requirement = _as_text(requirement, field="other")
+        rules.append(Rule.NOT_VOLUNTEER)
+
+    # 2. 우대·가점
+    in_description = _PREFERENCE.search(requirement.description) is not None
+    in_quote = _PREFERENCE.search(quote) is not None
+    if in_description or (in_quote and requirement.operator == "TEXT"):
+        if requirement.required or requirement.operator != "TEXT":
+            requirement = _as_text(requirement, required=False)
+            rules.append(Rule.PREFERENCE)
+    elif in_quote:
+        # 모델은 필수 값 조건으로 읽었는데 구절에 우대 표지가 있다. 필수는 두고 자동 판정만 막는다.
+        requirement = _as_text(requirement)
+        rules.append(Rule.PREFERENCE_MIXED)
+
+    # 3. 값 조건 낮춤
+    if requirement.operator != "TEXT":
+        rule = _downgrade_rule(requirement, quote)
+        if rule is not None:
+            requirement = _as_text(requirement)
+            rules.append(rule)
+
+    # 4. 학년 범위: 양 끝 두 값만 적힌 IN을 사이 값으로 채운다.
+    filled = _filled_grade_range(requirement, quote)
+    if filled is not None:
+        requirement = requirement.model_copy(update={"expected_value": filled})
+        rules.append(Rule.GRADE_RANGE)
+
+    # 5. 제외 문장의 설명이 긍정문이면 원문 구절로 바꾼다.
+    if _EXCLUSION.search(quote) and not _NEGATIVE.search(requirement.description):
+        requirement = requirement.model_copy(update={"description": quote})
+        rules.append(Rule.EXCLUSION_DESCRIPTION)
+
+    return Refined(requirement, tuple(rules))
+
+
+def refine_group(requirements: list[Requirement]) -> GroupRefined:
+    """공고 하나의 조건 전체를 보고, 함께 있으면 아무도 통과할 수 없는 EQ 필수 조건을 낮춘다.
+
+    Backend는 필수 조건을 AND로 묶는다. 같은 field에 값이 다른 EQ 필수 조건이 둘 이상이면
+    (대상 국가 목록이 `residenceAddress EQ` 141개로 뽑힌 경우) 모든 학생이 부적격이 된다.
+    - 같은 출처에서 값이 VALUE_LIST_MIN개 이상: 목록으로 보고 TEXT 조건 하나로 합친다.
+      인용문은 원문에 있어야 하므로 첫 항목의 것을 쓴다.
+    - 그보다 적으면: 각각 TEXT로 낮춘다(required는 그대로).
+    """
+    applied: list[Rule | None] = [None] * len(requirements)
+    changed: dict[int, Requirement] = {}
+    removed: set[int] = set()
+    for field in _SINGLE_VALUE_FIELDS:
+        members = [
+            position
+            for position, requirement in enumerate(requirements)
+            if requirement.required and requirement.field == field and requirement.operator == "EQ"
+        ]
+        if len({repr(requirements[position].expected_value) for position in members}) < 2:
+            continue
+        by_source: dict[str | None, list[int]] = {}
+        for position in members:
+            location = requirements[position].source_location
+            by_source.setdefault(location.document_id if location else None, []).append(position)
+        for group in by_source.values():
+            count = len({repr(requirements[position].expected_value) for position in group})
+            if count >= VALUE_LIST_MIN:
+                first = requirements[group[0]]
+                changed[group[0]] = _as_text(
+                    first,
+                    description=(
+                        f"다음 목록 중 하나에 해당({count}개 항목, 원문의 목록 확인): "
+                        f"{first.source_quote} 등"
+                    ),
+                )
+                removed.update(group[1:])
+                for position in group:
+                    applied[position] = Rule.VALUE_LIST
+            else:
+                for position in group:
+                    changed[position] = _as_text(requirements[position])
+                    applied[position] = Rule.CONFLICTING_VALUES
+    kept = [
+        changed.get(position, requirement)
+        for position, requirement in enumerate(requirements)
+        if position not in removed
+    ]
+    return GroupRefined(kept, tuple(applied))
+
+
+def _as_text(requirement: Requirement, **changes: object) -> Requirement:
+    update = {"operator": "TEXT", "expected_value": None, "gpa_scale": None, **changes}
+    return requirement.model_copy(update=update)
+
+
+def _values(requirement: Requirement) -> list[object]:
+    value = requirement.expected_value
+    return list(value) if type(value) is list else [value]
+
+
+def _ends_with_person(quote: str) -> bool:
+    return _PERSON_TAIL.search(_TRAILING.sub("", quote)) is not None
+
+
+def _is_work_qualification(quote: str) -> bool:
+    """근로·근무 시간을 말하지만 운영 규칙이 아니라 지원자의 자격이다.
+
+    "주 18시간 이상 근로 가능한 자"처럼 사람을 가리키거나, 끝말과 상관없이 "주 18시간 이상
+    근로 가능"처럼 그만큼 일할 수 있어야 한다는 말이면 자격이다. "1일 최대 8시간 근로 가능",
+    "월 80시간 근로 가능"처럼 상한이나 기간별 시간을 정하는 말은 운영 규칙이다.
+    """
+    if _ends_with_person(quote):
+        return True
+    return _WORK_AVAILABLE.search(quote) is not None and _WORK_LIMIT.search(quote) is None
+
+
+def _is_gender_for_everyone(requirement: Requirement, quote: str) -> bool:
+    if requirement.field != "gender":
+        return False
+    if requirement.operator == "IN" and {"MALE", "FEMALE"} <= set(_values(requirement)):
+        return True
+    return _GENDER_ALL_QUOTE.search(quote) is not None
+
+
+def _is_procedure_only(quote: str) -> bool:
+    """절차·서류·수칙 문장이고 자격을 말하는 표지가 없다."""
+    stripped = _TRAILING.sub("", quote)
+    looks_like_procedure = (
+        _PROCEDURE_TAIL.search(stripped) is not None
+        or _PROCEDURE_HEAD.search(stripped) is not None
+        or _CONDUCT.search(stripped) is not None
+    )
+    if not looks_like_procedure:
+        return False
+    return _QUALIFICATION.search(_DOCUMENT.sub(" ", stripped)) is None
+
+
+def _downgrade_rule(requirement: Requirement, quote: str) -> Rule | None:
+    if _is_inverted_exclusion(requirement, quote):
+        return Rule.EXCLUSION
+    if requirement.field == "enrollmentStatus" and _ENROLLMENT_QUALIFIER.search(quote):
+        return Rule.ENROLLMENT_QUALIFIER
+    if requirement.field == "department" and _DEPARTMENT_ONLY.search(quote):
+        return Rule.DEPARTMENT_ONLY
+    if requirement.field == "incomeBracket" and _INCOME_RANGE.search(quote):
+        return Rule.INCOME_RANGE
+    if _PROCEDURE_ACTION.search(quote):
+        return Rule.PROCEDURE_MIXED
+    return None
+
+
+def _is_inverted_exclusion(requirement: Requirement, quote: str) -> bool:
+    """제외 표지가 이 조건의 값 쪽에 붙어 있는지. "재학생(휴학생 제외)"의 ENROLLED는 해당 없다."""
+    markers = list(_EXCLUSION.finditer(quote))
+    if not markers:
+        return False
+    words = _value_words(requirement)
+    if words is None:
+        # 그 밖의 field는 Backend가 인용문을 다시 읽으므로 표지가 있으면 낮춘다.
+        return True
+    return any(
+        word in _clause_before(quote, marker.start()) for marker in markers for word in words
+    )
+
+
+def _value_words(requirement: Requirement) -> list[str] | None:
+    if requirement.field == "grade":
+        return ["학년"]
+    if requirement.field == "enrollmentStatus":
+        table = _STATUS_WORDS
+    elif requirement.field == "gender":
+        table = _GENDER_WORDS
+    else:
+        return None
+    words = [table.get(value) if type(value) is str else None for value in _values(requirement)]
+    if any(word is None for word in words):
+        return None
+    return words
+
+
+def _clause_before(quote: str, position: int) -> str:
+    head = quote[:position]
+    start = 0
+    for match in _CLAUSE_BREAK.finditer(head):
+        start = match.end()
+    return head[start:]
+
+
+def _filled_grade_range(requirement: Requirement, quote: str) -> list[int] | None:
+    if requirement.field != "grade" or requirement.operator != "IN":
+        return None
+    values = _values(requirement)
+    if len(values) != 2 or any(type(value) is not int for value in values):
+        return None
+    low, high = sorted(values)
+    if high - low < 2:
+        return None
+    pattern = rf"(?<!\d){low}\s*(?:학년)?{_RANGE_MARK}{high}\s*학년"
+    if re.search(pattern, quote) is None:
+        return None
+    return list(range(low, high + 1))
