@@ -977,8 +977,10 @@ def test_refine_off_keeps_the_llm_output_as_it_was_before_postprocess():
     ]
 
 
-def test_special_eligibility_items_split_by_the_llm_end_up_as_one_condition():
-    # 수급·차상위가 필수 조건 두 개로 나가면 Backend에서 모든 학생이 부적격이 된다.
+def test_special_eligibility_items_split_by_the_llm_are_not_merged_by_postprocess():
+    # 알려진 한계: 수급·차상위가 필수 조건 두 개로 나가면 Backend에서 모든 학생이 부적격이 된다.
+    # 후처리로 합치던 규칙은 인용문의 위치를 보지 않아 다른 자리의 나열과 합칠 수 있어서 껐다
+    # (PR #15 리뷰). 지금은 프롬프트의 "나열은 조건 하나로" 규칙에만 맡긴다.
     body = "지원 대상: 기초생활수급자 및 차상위계층"
     llm = FakeLlmClient(
         [
@@ -991,14 +993,46 @@ def test_special_eligibility_items_split_by_the_llm_end_up_as_one_condition():
 
     output = make_extractor(llm)(body_input(body))
 
+    assert [(r.field, r.operator, r.required, r.source_quote) for r in output.requirements] == [
+        ("incomeBracket", "TEXT", True, "기초생활수급자"),
+        ("incomeBracket", "TEXT", True, "차상위계층"),
+    ]
+    assert output.requirements_complete is True
+
+
+def test_required_item_is_not_replaced_by_a_preference_list_on_another_page():
+    # PR #15 리뷰: 1쪽의 필수 자격 "차상위계층"이 2쪽 우대 나열로 바뀌면서 인용문과 위치가
+    # 관계없는 문장의 것이 됐다.
+    pages = [
+        "지원 자격\n차상위계층",
+        "우대 사항\n기초생활수급자 및 차상위계층 우선 선발",
+    ]
+    llm = FakeLlmClient([[cond("차상위계층", "incomeBracket", "TEXT")]])
+
+    output = make_extractor(llm)(make_input(pdf_source("3001", pages)))
+
     (requirement,) = output.requirements
     assert (requirement.field, requirement.operator, requirement.required) == (
-        "other",
+        "incomeBracket",
         "TEXT",
         True,
     )
-    assert requirement.source_quote == "기초생활수급자 및 차상위계층"
-    assert output.requirements_complete is True
+    assert requirement.source_quote == "차상위계층"
+    assert requirement.source_location == SourceLocation(document_id="3001", page=1, section=None)
+
+
+def test_single_item_quote_is_not_stretched_to_part_of_a_list_cut_by_a_page_break():
+    # PR #15 리뷰: 나열이 쪽 경계에 걸리면 앞쪽 부분만("기초생활수급자 및 차상위계층") 인용문이
+    # 되어 다음 쪽의 "한부모가족"이 사라졌다.
+    pages = ["지원 자격\n기초생활수급자 및 차상위계층", "및 한부모가족"]
+    llm = FakeLlmClient([[cond("차상위계층", "incomeBracket", "TEXT")]])
+
+    output = make_extractor(llm)(make_input(pdf_source("3001", pages)))
+
+    (requirement,) = output.requirements
+    assert requirement.source_quote == "차상위계층"
+    assert requirement.field == "incomeBracket"
+    assert requirement.source_location == SourceLocation(document_id="3001", page=1, section=None)
 
 
 def test_postprocess_counts_are_logged_without_notice_text(caplog):

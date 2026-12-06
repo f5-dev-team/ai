@@ -12,6 +12,8 @@ Backend 근거(06e1ce8)
   (AnalysisResultEvaluator.compareExact).
 - 계약에는 부정 operator가 없다.
 - 인용문이 수급·차상위 한 낱말인 TEXT 조건은 자동 판정된다(IncomeRule.SPECIAL_TARGET).
+  나열에서 한 낱말만 뽑힌 조건을 합치는 규칙은 두지 않는다. 인용문이 원문의 어느 자리에서
+  나왔는지 모르면 다른 자리의 나열과 잘못 합칠 수 있다. 프롬프트 규칙에만 맡긴다.
 
 이 모듈은 순수 함수만 둔다. 로그를 남기지 않고 입력을 고치지 않는다.
 """
@@ -20,8 +22,7 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-from src.service.modules.document_analysis.quotes import SourceIndex
-from src.service.modules.document_analysis.schemas import Requirement, SourceLocation
+from src.service.modules.document_analysis.schemas import Requirement
 
 
 class Rule(StrEnum):
@@ -37,7 +38,6 @@ class Rule(StrEnum):
     PREFERENCE_MIXED = "preference_mixed"
     INCOME_RANGE = "income_range"
     NOT_VOLUNTEER = "not_volunteer"
-    SPECIAL_LIST = "special_list"
     # 필수 → 우대
     PREFERENCE = "preference"
     # 표기만
@@ -85,12 +85,13 @@ _PROCEDURE_HEAD = re.compile(
 )
 # 근로 수칙
 _CONDUCT = re.compile(r"금지|환수|출근부|근로\s*일지|근로\s*수칙|무단\s*결근|근무\s*태도")
-# 서류 이름. "재학증명서", "소득분위 확인서"의 재학·소득분위는 자격을 말하는 것이 아니다.
+# 서류 이름. "재학증명서", "소득분위 확인서", "외국인등록증"의 재학·소득분위·외국인은 자격을
+# 말하는 것이 아니다.
 _DOCUMENT = re.compile(
     r"(?:(?:소득\s*(?:분위|구간)|학자금\s*지원\s*구간|주민등록|가족\s*관계|재학|휴학|성적|졸업"
-    r"|수급자?|차상위\s*(?:계층)?|장애인?|건강\s*보험료?|추천|통장)\s*)?"
+    r"|수급자?|차상위\s*(?:계층)?|장애인?|건강\s*보험료?|추천|통장|외국인)\s*)?"
     r"[^\s,()]*(?:증명서|확인서|등본|초본|신청서|동의서|서약서|추천서|계획서|소개서|명세서|통지서"
-    r"|납부서|원서|학생증|신분증|사본|원본|서류|증빙|양식|서식)[^\s,()]*"
+    r"|납부서|원서|학생증|신분증|등록증|사본|원본|서류|증빙|양식|서식)[^\s,()]*"
 )
 # 자격을 말하는 표지. 하나라도 있으면 절차 문장으로 보지 않는다(뺌은 좁게).
 _QUALIFICATION = re.compile(
@@ -98,6 +99,11 @@ _QUALIFICATION = re.compile(
     r"|본교|재적|재학|휴학|졸업|수료|학년|평점|학점|성적|구간|분위|수급|차상위|저소득|거주"
     r"|주민등록|주소|추천|국가장학금|한국장학재단|만\s*\d+\s*세|학과(?!장)|전공|소득|가구|가정|자녀"
     r"|장애|보훈|유공|다문화|수혜|중복|이중|제외|불가|없"
+    # 국적, 그리고 "대한민국 국적자만 신청 가능"처럼 "…만 신청·지원 가능"으로 대상을 한정하는 말.
+    # "온라인으로만 신청 가능", "홈페이지에서만", "12일까지만"은 방법·장소·기한이라 뺀다.
+    r"|국적|내국인|외국인|(?<![로서지])만\s*(?:신청|지원)(?:이|가)?\s*(?:가능|할\s*수)"
+    # 수혜·선발 자격을 잃은 사람을 가르는 말: "영구탈락자", "탈락한 자가 … 신청 가능"
+    r"|탈락"
 )
 # 값 조건에 섞인 절차 표지
 _PROCEDURE_ACTION = re.compile(r"제출|발급|서명|날인|첨부|면접")
@@ -108,6 +114,17 @@ _WORK_HOURS = re.compile(
 )
 _WORK = re.compile(r"근로|근무")
 _PERSON_TAIL = re.compile(r"(?:자|학생)$")
+# 지원자가 그만큼 일할 수 있어야 한다는 말: "주 18시간 이상 근로 가능", "근로 배정 가능자",
+# "근무할 수 있는"
+_WORK_AVAILABLE = re.compile(
+    r"(?:근로|근무)(?:\s*배정)?(?:가|이)?\s*가능|(?:근로|근무)\s*할\s*수\s*있"
+)
+# 일하는 시간의 상한이나 기간별 시간을 정하는 말. 운영 규칙이다: "1일 최대 8시간",
+# "주 20시간 이내", "월 80시간". "월 40시간 이상"은 지원자가 채워야 하는 시간이라 뺀다.
+_WORK_LIMIT = re.compile(
+    r"최대|\d+\s*시간\s*(?:이내|이하|미만|까지|한도)"
+    r"|(?<![가-힣])(?:1\s*일|일|매일|월|매월|학기당)\s*\d+\s*시간(?!\s*이상)"
+)
 
 _GENDER_ALL_QUOTE = re.compile(
     r"남\s*(?:성|자)?\s*(?:또는|혹은|및|[,/·ㆍ])\s*여|남\s*녀\s*(?:무관|불문|모두|공통)"
@@ -133,39 +150,24 @@ _PREFERENCE = re.compile(
     r"우대|우선\s*(?:선발|지원|선정|순위|배정)|우선적|가산점|(?<![가-힣])가점|배점"
 )
 
-# Backend IncomeRule.SPECIAL_TARGET과 같은 모양: 이 인용문은 자동 판정된다.
-_SPECIAL_SINGLE = re.compile(
-    r"\s*(?:(?:지원\s*)?대상\s*[:：]\s*)?"
-    r"(?:(?:국민\s*)?기초\s*생활(?:\s*보장)?\s*수급(?:자)?|차상위(?:\s*계층)?)"
-    r"(?:\s*해당자)?\s*[.。]?\s*"
-)
-_SPECIAL_TERM = (
-    r"(?:(?:국민\s*)?기초\s*(?:생활)?(?:\s*보장)?\s*수급(?:권?자)?"
-    r"|기초(?=\s*[,，·ㆍ・/]\s*차상위)"
-    r"|차상위(?:\s*계층)?(?:\s*자)?"
-    r"|한부모(?:\s*가[족정])?)"
-)
-_SPECIAL_SEPARATOR = r"\s*(?:[,，·ㆍ・/]|및|또는|혹은|이?나(?=\s))\s*"
-_SPECIAL_LIST = re.compile(f"{_SPECIAL_TERM}(?:{_SPECIAL_SEPARATOR}{_SPECIAL_TERM})+")
-
 _RANGE_MARK = r"\s*[~∼～\-–]\s*"
 _INCOME_RANGE = re.compile(rf"\d+\s*(?:구간|분위)?{_RANGE_MARK}\d+\s*(?:구간|분위)")
 
 
-def refine(requirement: Requirement, index: SourceIndex) -> Refined:
-    """조건 하나를 그대로 두거나, 고치거나, 뺀다."""
+def refine(requirement: Requirement) -> Refined:
+    """조건 하나를 그대로 두거나, 고치거나, 뺀다. 그 조건의 인용문·설명·값만 본다."""
     quote = requirement.source_quote or ""
     rules: list[Rule] = []
 
     # 1. 뺌
     if _is_gender_for_everyone(requirement, quote):
         return Refined(None, (Rule.GENDER_ALL,))
-    if "봉사" not in quote and _WORK_HOURS.search(quote) and not _ends_with_person(quote):
+    if "봉사" not in quote and _WORK_HOURS.search(quote) and not _is_work_qualification(quote):
         return Refined(None, (Rule.WORK_HOURS,))
     if _is_procedure_only(quote):
         return Refined(None, (Rule.PROCEDURE,))
     if requirement.field == "volunteerHours" and "봉사" not in quote:
-        if _WORK.search(quote):
+        if _WORK.search(quote) and not _is_work_qualification(quote):
             return Refined(None, (Rule.WORK_HOURS,))
         requirement = _as_text(requirement, field="other")
         rules.append(Rule.NOT_VOLUNTEER)
@@ -195,14 +197,7 @@ def refine(requirement: Requirement, index: SourceIndex) -> Refined:
         requirement = requirement.model_copy(update={"expected_value": filled})
         rules.append(Rule.GRADE_RANGE)
 
-    # 5. 수급·차상위 나열에서 한 낱말만 필수로 뽑힌 경우
-    merged = _merged_special_list(requirement, quote, index)
-    if merged is not None:
-        requirement = merged
-        rules.append(Rule.SPECIAL_LIST)
-        quote = requirement.source_quote or ""
-
-    # 6. 제외 문장의 설명이 긍정문이면 원문 구절로 바꾼다.
+    # 5. 제외 문장의 설명이 긍정문이면 원문 구절로 바꾼다.
     if _EXCLUSION.search(quote) and not _NEGATIVE.search(requirement.description):
         requirement = requirement.model_copy(update={"description": quote})
         rules.append(Rule.EXCLUSION_DESCRIPTION)
@@ -272,6 +267,18 @@ def _values(requirement: Requirement) -> list[object]:
 
 def _ends_with_person(quote: str) -> bool:
     return _PERSON_TAIL.search(_TRAILING.sub("", quote)) is not None
+
+
+def _is_work_qualification(quote: str) -> bool:
+    """근로·근무 시간을 말하지만 운영 규칙이 아니라 지원자의 자격이다.
+
+    "주 18시간 이상 근로 가능한 자"처럼 사람을 가리키거나, 끝말과 상관없이 "주 18시간 이상
+    근로 가능"처럼 그만큼 일할 수 있어야 한다는 말이면 자격이다. "1일 최대 8시간 근로 가능",
+    "월 80시간 근로 가능"처럼 상한이나 기간별 시간을 정하는 말은 운영 규칙이다.
+    """
+    if _ends_with_person(quote):
+        return True
+    return _WORK_AVAILABLE.search(quote) is not None and _WORK_LIMIT.search(quote) is None
 
 
 def _is_gender_for_everyone(requirement: Requirement, quote: str) -> bool:
@@ -359,32 +366,3 @@ def _filled_grade_range(requirement: Requirement, quote: str) -> list[int] | Non
     if re.search(pattern, quote) is None:
         return None
     return list(range(low, high + 1))
-
-
-def _merged_special_list(
-    requirement: Requirement, quote: str, index: SourceIndex
-) -> Requirement | None:
-    if (
-        not requirement.required
-        or requirement.operator != "TEXT"
-        or requirement.field not in ("incomeBracket", "other")
-        or _SPECIAL_SINGLE.fullmatch(quote) is None
-    ):
-        return None
-    listed = index.enclosing_match(quote, _SPECIAL_LIST)
-    if listed is None:
-        return None
-    match = index.locate(listed)
-    if match is None:
-        return None
-    location = None
-    if match.document_id is not None:
-        location = SourceLocation(document_id=match.document_id, page=match.page, section=None)
-    return requirement.model_copy(
-        update={
-            "field": "other",
-            "description": f"다음 중 하나에 해당: {match.quote}",
-            "source_quote": match.quote,
-            "source_location": location,
-        }
-    )

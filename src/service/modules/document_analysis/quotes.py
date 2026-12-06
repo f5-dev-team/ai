@@ -58,21 +58,6 @@ class SourceIndex:
             return QuoteMatch(normalized, self._document_id, None)
         return None
 
-    def enclosing_match(self, quote: str, pattern: re.Pattern[str]) -> str | None:
-        """pattern이 일치한 원문 구간 중 인용문을 포함하면서 인용문보다 긴 것. 없으면 None.
-
-        돌려주는 문자열은 공백을 정리한 원문의 일부라서 locate()로 다시 찾을 수 있다.
-        """
-        normalized = normalize_whitespace(quote)
-        if not normalized:
-            return None
-        for text in (*(text for _, text in self._pages), self._whole):
-            for match in pattern.finditer(text):
-                span = match.group(0).strip()
-                if normalized in span and span != normalized:
-                    return span
-        return None
-
 
 def has_broken_decimal(quote: str) -> bool:
     """인용문에 "3. 5"처럼 갈라진 소수가 보이는지. 번호 목록("1. 3.5 이상")은 아니다."""

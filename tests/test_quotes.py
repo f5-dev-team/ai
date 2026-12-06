@@ -1,7 +1,5 @@
 """인용문 원문 대조: 출처에 글자 그대로 있는지, 위치(documentId, page)를 어떻게 정하는지."""
 
-import re
-
 import pytest
 
 from src.service.modules.document_analysis.quotes import (
@@ -163,20 +161,3 @@ def test_has_broken_decimal(quote, expected):
 )
 def test_quote_has_number(quote, value, expected):
     assert quote_has_number(quote, value) is expected
-
-
-def test_enclosing_match_returns_the_longer_span_that_contains_the_quote():
-    index = SourceIndex(body_source("지원 대상: 기초생활수급자 및\n차상위계층 가정"))
-    pattern = re.compile(r"기초생활수급자 및 차상위계층")
-
-    assert index.enclosing_match("차상위계층", pattern) == "기초생활수급자 및 차상위계층"
-    # 돌려준 구간은 원문에 있으므로 인용문으로 다시 찾을 수 있다.
-    assert index.locate("기초생활수급자 및 차상위계층") is not None
-
-
-def test_enclosing_match_is_none_when_nothing_longer_contains_the_quote():
-    index = SourceIndex(body_source("차상위계층 우대"))
-
-    assert index.enclosing_match("차상위계층", re.compile(r"차상위계층")) is None
-    assert index.enclosing_match("기초생활수급자", re.compile(r"차상위계층 우대")) is None
-    assert index.enclosing_match("  ", re.compile(r"차상위계층")) is None

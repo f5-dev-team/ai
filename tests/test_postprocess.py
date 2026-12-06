@@ -10,9 +10,7 @@ from src.service.modules.document_analysis.postprocess import (
     refine,
     refine_group,
 )
-from src.service.modules.document_analysis.quotes import SourceIndex
 from src.service.modules.document_analysis.schemas import Requirement, SourceLocation
-from tests.source_fakes import body_source, pdf_source
 
 
 def req(
@@ -37,9 +35,8 @@ def req(
     )
 
 
-def run(requirement: Requirement, source_text: str | None = None) -> Refined:
-    index = SourceIndex(body_source(source_text or requirement.source_quote))
-    return refine(requirement, index)
+def run(requirement: Requirement) -> Refined:
+    return refine(requirement)
 
 
 # 자격 조건이 아니라서 빠지는 문장
@@ -54,6 +51,16 @@ DROPPED = [
     pytest.param(req("장학금은 학기당 1회 지급"), Rule.PROCEDURE, id="지급 횟수"),
     pytest.param(req("근로 중 개인 용무 금지"), Rule.PROCEDURE, id="근로 수칙"),
     pytest.param(req("주 20시간 이내 근로"), Rule.WORK_HOURS, id="근로 시간 운영"),
+    pytest.param(req("1일 최대 8시간 근로 가능"), Rule.WORK_HOURS, id="1일 최대"),
+    pytest.param(req("학기 중 주 20시간까지 근로 가능"), Rule.WORK_HOURS, id="시간까지"),
+    pytest.param(req("월 80시간 근로 가능"), Rule.WORK_HOURS, id="월 80시간"),
+    pytest.param(req("근로 시간: 월 80시간"), Rule.WORK_HOURS, id="근로 시간 항목"),
+    pytest.param(req("재학증명서를 제출하여야 합니다"), Rule.PROCEDURE, id="제출 지시"),
+    pytest.param(req("외국인등록증 사본 제출"), Rule.PROCEDURE, id="서류 이름의 외국인"),
+    pytest.param(req("외국인 등록증 사본 1부 제출"), Rule.PROCEDURE, id="띄어 쓴 서류 이름"),
+    pytest.param(req("온라인으로만 신청 가능"), Rule.PROCEDURE, id="신청 방법 한정"),
+    pytest.param(req("홈페이지에서만 신청 가능"), Rule.PROCEDURE, id="신청 장소 한정"),
+    pytest.param(req("12월 12일까지만 신청 가능"), Rule.PROCEDURE, id="신청 기한 한정"),
     pytest.param(
         req("주 18시간 근로", "volunteerHours", "GTE", 18),
         Rule.WORK_HOURS,
@@ -76,6 +83,40 @@ UNCHANGED = [
     pytest.param(req("한국장학재단 국가장학금 신청 필수"), id="국가장학금 신청"),
     pytest.param(req("타 장학금 중복 수혜 금지"), id="중복 수혜"),
     pytest.param(req("주 18시간 이상 근로 가능한 자"), id="사람을 가리키는 근로 시간"),
+    # PR #15 리뷰: 끝말이 "자"가 아니어도 지원자가 일할 수 있는 시간은 자격이다.
+    pytest.param(req("주 18시간 이상 근로 가능"), id="끝말 없는 근로 가능 시간"),
+    pytest.param(req("주 18시간 근로 가능"), id="이상이 없는 근로 가능 시간"),
+    pytest.param(req("월 40시간 이상 근무할 수 있어야 함"), id="근무할 수 있어야 함"),
+    pytest.param(req("주 20시간 이내 근로 가능한 자"), id="상한이 있어도 사람을 가리킴"),
+    pytest.param(
+        req(
+            "주 18시간 이상 근로 배정 가능자 우대",
+            required=False,
+            description="주 18시간 이상 근로 배정이 가능하면 우대한다",
+        ),
+        id="우대로 끝나는 근로 가능 시간",
+    ),
+    # PR #15 리뷰: 국적과 "…만 신청·지원 가능"은 절차로 끝나도 자격이다.
+    pytest.param(req("대한민국 국적자만 신청 가능"), id="국적자만 신청 가능"),
+    pytest.param(req("대한민국 국적 소지자에 한하여 신청"), id="국적"),
+    pytest.param(req("내국인만 지원 가능"), id="내국인"),
+    pytest.param(req("외국인 유학생 신청 가능"), id="외국인"),
+    pytest.param(req("공과대학 소속만 신청 가능"), id="…만 신청 가능"),
+    pytest.param(req("본인만 지원할 수 있음"), id="…만 지원할 수"),
+    # 12/6 검증 실행: "신청 가능"으로 끝나는 필수 제외 조건이 절차 문장으로 빠졌다.
+    pytest.param(
+        req(
+            "국가우수장학금(이공계) 영구탈락자. 다만, 자퇴·포기 등으로 영구 탈락한 자가 "
+            "동일 대학에 신입학하거나, 타 대학으로 신·편입학한 경우에는 신청 가능",
+            description=(
+                "국가우수장학금(이공계) 영구탈락자는 원칙적으로 제외되지만, 자퇴·포기 등으로 "
+                "영구 탈락한 사람이 동일 대학에 신입학하거나 타 대학으로 신·편입학한 경우에는 "
+                "신청할 수 있다"
+            ),
+        ),
+        id="영구탈락자 예외",
+    ),
+    pytest.param(req("중도 탈락자는 다음 학기부터 신청 가능"), id="탈락"),
     pytest.param(req("평가점수 80점 이상"), id="평가점수의 가점은 우대가 아님"),
     pytest.param(req("여학생", "gender", "EQ", "FEMALE"), id="여학생"),
     pytest.param(req("봉사시간 20시간 이상", "volunteerHours", "GTE", 20), id="봉사 시간"),
@@ -109,7 +150,11 @@ UNCHANGED = [
     pytest.param(req("2~4학년", "grade", "IN", [2, 3, 4]), id="이미 채워진 학년 범위"),
     pytest.param(req("3~4학년", "grade", "IN", [3, 4]), id="사이 값이 없는 범위"),
     pytest.param(req("저소득층 우대", required=False, description="저소득층 우대"), id="이미 우대"),
-    pytest.param(req("차상위계층", "incomeBracket"), id="원문에 단독으로 있는 차상위"),
+    # 수급·차상위 한 낱말만 뽑힌 조건을 나열과 합치는 규칙은 두지 않는다(PR #15 리뷰).
+    pytest.param(req("차상위계층", "incomeBracket"), id="차상위 한 낱말"),
+    pytest.param(req("기초생활수급자", "incomeBracket"), id="수급 한 낱말"),
+    pytest.param(req("차상위", "other"), id="other로 뽑힌 차상위"),
+    pytest.param(req("기초생활수급자 및 차상위계층"), id="모델이 나열 전체를 인용"),
 ]
 
 # 자동 판정되는 값 조건이 TEXT로 낮아진다. required는 그대로다.
@@ -203,6 +248,12 @@ DOWNGRADED = [
         Rule.NOT_VOLUNTEER,
         "other",
         id="봉사가 아닌 시간",
+    ),
+    pytest.param(
+        req("주 18시간 이상 근로 가능", "volunteerHours", "GTE", 18),
+        Rule.NOT_VOLUNTEER,
+        "other",
+        id="근로 가능 시간이 봉사 시간으로 뽑힘",
     ),
 ]
 
@@ -325,69 +376,28 @@ def test_grade_range_written_as_two_ends_is_filled(quote):
     assert refined.requirement == requirement.model_copy(update={"expected_value": [2, 3, 4]})
 
 
-@pytest.mark.parametrize(
-    ("source_text", "quote", "expected_quote"),
-    [
-        pytest.param(
-            "지원 대상: 기초생활수급자 및 차상위계층 가정의 대학생",
-            "차상위계층",
-            "기초생활수급자 및 차상위계층",
-            id="및",
-        ),
-        pytest.param(
-            "기초생활수급자, 차상위계층, 한부모가족 중 해당자",
-            "기초생활수급자",
-            "기초생활수급자, 차상위계층, 한부모가족",
-            id="쉼표 나열",
-        ),
-        pytest.param("기초·차상위 가정", "차상위", "기초·차상위", id="가운데점"),
-        pytest.param(
-            "기초생활수급자 또는\n차상위계층",
-            "차상위계층",
-            "기초생활수급자 또는 차상위계층",
-            id="줄바꿈",
-        ),
-    ],
-)
-def test_one_item_of_a_special_eligibility_list_is_merged_into_the_whole_list(
-    source_text, quote, expected_quote
-):
-    # 수급·차상위 한 낱말만 필수로 나가면 Backend가 자동 판정해 다른 쪽 학생이 부적격이 된다.
-    requirement = req(quote, "incomeBracket", description="차상위계층이어야 한다")
-
-    refined = run(requirement, source_text)
-
-    assert refined.rules == (Rule.SPECIAL_LIST,)
-    assert refined.requirement == Requirement(
-        field="other",
-        operator="TEXT",
-        expected_value=None,
-        gpa_scale=None,
-        required=True,
-        description=f"다음 중 하나에 해당: {expected_quote}",
-        source_quote=expected_quote,
-        source_location=None,
-    )
-
-
-def test_merged_special_list_gets_the_location_of_the_list():
-    index = SourceIndex(pdf_source("3001", ["장학생 선발 공고", "기초생활수급자 및 차상위계층"]))
+def test_refine_keeps_the_quote_and_location_the_condition_came_with():
+    # 후처리는 그 조건의 인용문만 본다. 원문의 다른 자리에서 구절을 가져와 인용문이나 위치를
+    # 바꾸지 않는다(PR #15 리뷰: 다른 쪽의 우대 나열과 합쳐지던 문제).
+    location = SourceLocation(document_id="3001", page=1, section=None)
     requirement = req("차상위계층", "incomeBracket").model_copy(
-        update={"source_location": SourceLocation(document_id="3001", page=2, section=None)}
+        update={"source_location": location}
     )
 
-    refined = refine(requirement, index)
+    refined = run(requirement)
 
-    assert refined.requirement.source_quote == "기초생활수급자 및 차상위계층"
-    assert refined.requirement.source_location == SourceLocation(
-        document_id="3001", page=2, section=None
-    )
+    assert refined == Refined(requirement, ())
+    assert refined.requirement.source_location == location
 
 
-def test_optional_special_eligibility_item_is_not_merged():
+def test_optional_special_eligibility_item_is_left_unchanged():
     requirement = req("차상위계층", "incomeBracket", required=False)
 
-    assert run(requirement, "기초생활수급자 및 차상위계층 우대") == Refined(requirement, ())
+    assert run(requirement) == Refined(requirement, ())
+
+
+def test_there_is_no_rule_that_merges_special_eligibility_items():
+    assert "special_list" not in {rule.value for rule in Rule}
 
 
 def _all_cases() -> list[Requirement]:

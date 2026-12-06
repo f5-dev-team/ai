@@ -331,7 +331,7 @@ class ConditionExtractor:
                 result.gpa_scale_cleared += converted.gpa_scale_cleared
                 requirement = converted.requirement
                 if self._refine:
-                    refined = refine_requirement(requirement, index)
+                    refined = refine_requirement(requirement)
                     result.refined.update(refined.rules)
                     if refined.requirement is None:
                         # 자격 조건이 아닌 문장이다. 놓친 조건이 아니라서 dropped로 세지 않는다.
