@@ -125,13 +125,13 @@ def test_source_location_follows_where_the_quote_was_found():
                     ),
                 ]
             ],
-            "한글 문서": [[cond("추천서 제출", "other", "TEXT")]],
+            "한글 문서": [[cond("학과장이 추천한 자", "other", "TEXT")]],
         }
     )
     analysis_input = make_input(
         body_source(BODY),
         pdf_source("3001", PDF_PAGES),
-        hwp_source("3002", "한글 문서\n추천서 제출"),
+        hwp_source("3002", "한글 문서\n학과장이 추천한 자"),
     )
 
     output = make_extractor(llm)(analysis_input)
@@ -448,7 +448,9 @@ def test_requirements_follow_source_order_even_when_a_later_call_returns_first()
         pytest.param(cond("3학년 이상", "grade", "GTE", 3.0), 3, id="grade 3.0 → 3"),
         pytest.param(cond("3학년 이상", "grade", "IN", [3.0, 4.0]), [3, 4], id="grade 배열"),
         pytest.param(cond("3학년 이상", "age", "LTE", 29.0), 29, id="age"),
-        pytest.param(cond("3학년 이상", "volunteerHours", "GTE", 40.0), 40, id="volunteerHours"),
+        pytest.param(
+            cond("봉사시간 40시간 이상", "volunteerHours", "GTE", 40.0), 40, id="volunteerHours"
+        ),
         pytest.param(
             cond("학자금 지원구간 8구간 이하", "incomeBracket", "LTE", 8.0),
             8,
@@ -463,7 +465,8 @@ def test_requirements_follow_source_order_even_when_a_later_call_returns_first()
     ],
 )
 def test_value_notation_is_fixed_to_the_contract_form(item, expected_value):
-    output = make_extractor(FakeLlmClient([[item]]))(body_input())
+    # 봉사 조건은 인용문에 "봉사"가 있어야 봉사 시간으로 남는다(postprocess의 not_volunteer 규칙).
+    output = make_extractor(FakeLlmClient([[item]]))(body_input(BODY + " 봉사시간 40시간 이상."))
 
     (requirement,) = output.requirements
     assert requirement.expected_value == expected_value
@@ -926,3 +929,125 @@ def test_skipped_call_is_logged(caplog):
     assert "LLM 호출 생략 documentId=- part=1/1 attempt=1 reason=time_budget" in logs
     assert "elapsedSeconds=81.500" in logs
     assert "notStarted=1" in logs
+
+
+NOISY_BODY = BODY + " 제출 서류: 재학증명서 1부 제출. 국가근로 참여 중인 재학생은 선발 제외."
+NOISE = cond("재학증명서 1부 제출", "other", "TEXT", description="재학증명서를 낸다")
+FLIPPED_EXCLUSION = cond(
+    "국가근로 참여 중인 재학생은 선발 제외",
+    "enrollmentStatus",
+    "EQ",
+    "ENROLLED",
+    description="국가근로 참여 중인 재학생이어야 한다",
+)
+
+
+def test_postprocess_drops_noise_without_making_the_result_incomplete():
+    # 자격 조건이 아닌 문장을 뺀 것은 "놓친 조건"이 아니다. requirementsComplete는 그대로 true다.
+    llm = FakeLlmClient([[GRADE, NOISE, FLIPPED_EXCLUSION]])
+
+    output = make_extractor(llm)(body_input(NOISY_BODY))
+
+    assert output.requirements_complete is True
+    assert [(r.field, r.operator, r.expected_value) for r in output.requirements] == [
+        ("grade", "GTE", 3),
+        ("enrollmentStatus", "TEXT", None),
+    ]
+    assert output.requirements[1].description == "국가근로 참여 중인 재학생은 선발 제외"
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+
+
+def test_postprocess_keeps_the_order_of_the_remaining_conditions():
+    llm = FakeLlmClient([[FLIPPED_EXCLUSION, NOISE, GRADE]])
+
+    output = make_extractor(llm)(body_input(NOISY_BODY))
+
+    assert [r.field for r in output.requirements] == ["enrollmentStatus", "grade"]
+
+
+def test_refine_off_keeps_the_llm_output_as_it_was_before_postprocess():
+    llm = FakeLlmClient([[GRADE, NOISE, FLIPPED_EXCLUSION]])
+
+    output = make_extractor(llm, refine=False)(body_input(NOISY_BODY))
+
+    assert [(r.field, r.operator, r.expected_value) for r in output.requirements] == [
+        ("grade", "GTE", 3),
+        ("other", "TEXT", None),
+        ("enrollmentStatus", "EQ", "ENROLLED"),
+    ]
+
+
+def test_special_eligibility_items_split_by_the_llm_end_up_as_one_condition():
+    # 수급·차상위가 필수 조건 두 개로 나가면 Backend에서 모든 학생이 부적격이 된다.
+    body = "지원 대상: 기초생활수급자 및 차상위계층"
+    llm = FakeLlmClient(
+        [
+            [
+                cond("기초생활수급자", "incomeBracket", "TEXT"),
+                cond("차상위계층", "incomeBracket", "TEXT"),
+            ]
+        ]
+    )
+
+    output = make_extractor(llm)(body_input(body))
+
+    (requirement,) = output.requirements
+    assert (requirement.field, requirement.operator, requirement.required) == (
+        "other",
+        "TEXT",
+        True,
+    )
+    assert requirement.source_quote == "기초생활수급자 및 차상위계층"
+    assert output.requirements_complete is True
+
+
+def test_postprocess_counts_are_logged_without_notice_text(caplog):
+    llm = FakeLlmClient([[GRADE, NOISE, FLIPPED_EXCLUSION]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input(NOISY_BODY))
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "extracted=3 kept=2 dropped=0" in logs
+    assert "noiseDropped=1 refined=exclusion:1,exclusion_description:1,procedure:1" in logs
+    assert "complete=True" in logs
+    for text in ("재학증명서", "국가근로", "선발 제외"):
+        assert text not in logs
+
+
+COUNTRY_BODY = "지원 자격: 3학년 이상. 지원 대상 국가: 가나, 네팔, 라오스, 몽골, 베트남, 케냐"
+COUNTRY_CONDITIONS = [
+    cond(name, "residenceAddress", "EQ", name)
+    for name in ("가나", "네팔", "라오스", "몽골", "베트남", "케냐")
+]
+
+
+def test_listed_values_extracted_as_many_eq_conditions_end_up_as_one(caplog):
+    # 값이 다른 EQ 필수 조건이 여럿이면 Backend에서 모든 학생이 부적격이 된다.
+    llm = FakeLlmClient([[GRADE, *COUNTRY_CONDITIONS]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(COUNTRY_BODY))
+
+    assert [(r.field, r.operator, r.expected_value) for r in output.requirements] == [
+        ("grade", "GTE", 3),
+        ("residenceAddress", "TEXT", None),
+    ]
+    assert output.requirements[1].source_quote == "가나"
+    # 합쳐서 줄어든 것은 놓친 조건이 아니다.
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "kept=2" in logs
+    assert "refined=value_list:6 merged=5" in logs
+    assert "deduped=0" in logs
+    for text in ("가나", "케냐"):
+        assert text not in logs
+
+
+def test_refine_off_keeps_listed_eq_conditions():
+    llm = FakeLlmClient([[GRADE, *COUNTRY_CONDITIONS]])
+
+    output = make_extractor(llm, refine=False)(body_input(COUNTRY_BODY))
+
+    assert [r.operator for r in output.requirements] == ["GTE", *["EQ"] * 6]

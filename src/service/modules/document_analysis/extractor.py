@@ -42,6 +42,8 @@ from src.service.modules.document_analysis.contract_validator import (
     OPERATORS,
 )
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
+from src.service.modules.document_analysis.postprocess import refine as refine_requirement
+from src.service.modules.document_analysis.postprocess import refine_group
 from src.service.modules.document_analysis.quotes import (
     SourceIndex,
     has_broken_decimal,
@@ -120,6 +122,10 @@ class _UnitResult:
     downgraded: int = 0
     text_cleared: int = 0
     gpa_scale_cleared: int = 0
+    # 후처리가 자격 조건이 아니라고 보고 뺀 수. dropped(검증·대조 탈락)와 따로 센다.
+    noise_dropped: int = 0
+    # 후처리 규칙 이름 → 적용된 횟수
+    refined: Counter = field(default_factory=Counter)
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -181,6 +187,7 @@ class ConditionExtractor:
         always_incomplete: bool = False,
         max_concurrency: int = MAX_CONCURRENT_CALLS,
         system_prompt: str | None = None,
+        refine: bool = True,
     ) -> None:
         self._llm = llm
         self._select = select
@@ -191,6 +198,8 @@ class ConditionExtractor:
         self._always_incomplete = always_incomplete
         self._max_concurrency = max_concurrency
         self._system_prompt = system_prompt
+        # 후처리(postprocess.refine)를 끄면 프롬프트 v2 때와 같은 경로다. 비교 실행에만 쓴다.
+        self._refine = refine
         self._json_schema = build_json_schema()
 
     def __call__(self, analysis_input: AnalysisInput) -> AnalysisOutput:
@@ -222,6 +231,15 @@ class ConditionExtractor:
             )
 
         collected = [requirement for result in results for requirement in result.requirements]
+        refined = sum((result.refined for result in results), Counter())
+        merged = 0
+        if self._refine:
+            # 공고 단위 규칙: 함께 있으면 아무도 통과할 수 없는 EQ 필수 조건을 낮추거나 합친다.
+            # 합쳐서 줄어든 조건은 놓친 조건이 아니므로 requirementsComplete를 낮추지 않는다.
+            grouped = refine_group(collected)
+            refined.update(rule for rule in grouped.applied if rule is not None)
+            merged = len(collected) - len(grouped.requirements)
+            collected = grouped.requirements
         requirements = _remove_duplicates(collected)
         dropped = sum(sum(result.dropped.values()) for result in results)
         complete = (
@@ -235,7 +253,7 @@ class ConditionExtractor:
             "조건 추출 완료 scholarshipId=%s version=%s model=%s effort=%s promptVersion=%s "
             "units=%d failed=%d notStarted=%d extracted=%d kept=%d dropped=%d downgraded=%d "
             "textCleared=%d gpaScaleCleared=%d deduped=%d complete=%s "
-            "inputTokens=%d outputTokens=%d seconds=%.3f",
+            "inputTokens=%d outputTokens=%d seconds=%.3f noiseDropped=%d refined=%s merged=%d",
             analysis_input.scholarship_id,
             analysis_input.scholarship_version,
             self._llm.model,
@@ -255,6 +273,9 @@ class ConditionExtractor:
             sum(result.input_tokens for result in results),
             sum(result.output_tokens for result in results),
             self._clock() - extraction_started,
+            sum(result.noise_dropped for result in results),
+            _format_reasons(refined),
+            merged,
         )
         return AnalysisOutput(requirements_complete=complete, requirements=requirements)
 
@@ -305,14 +326,23 @@ class ConditionExtractor:
                 if isinstance(converted, DropReason):
                     result.dropped[converted] += 1
                     continue
-                result.requirements.append(converted.requirement)
                 result.downgraded += converted.downgraded
                 result.text_cleared += converted.text_cleared
                 result.gpa_scale_cleared += converted.gpa_scale_cleared
+                requirement = converted.requirement
+                if self._refine:
+                    refined = refine_requirement(requirement, index)
+                    result.refined.update(refined.rules)
+                    if refined.requirement is None:
+                        # 자격 조건이 아닌 문장이다. 놓친 조건이 아니라서 dropped로 세지 않는다.
+                        result.noise_dropped += 1
+                        continue
+                    requirement = refined.requirement
+                result.requirements.append(requirement)
             logger.info(
                 "LLM 호출 %s attempt=%d seconds=%.3f inputTokens=%d outputTokens=%d "
                 "extracted=%d kept=%d dropped=%d downgraded=%d textCleared=%d gpaScaleCleared=%d "
-                "reasons=%s",
+                "reasons=%s noiseDropped=%d refined=%s",
                 label,
                 attempt,
                 self._clock() - call_started,
@@ -325,6 +355,8 @@ class ConditionExtractor:
                 result.text_cleared,
                 result.gpa_scale_cleared,
                 _format_reasons(result.dropped),
+                result.noise_dropped,
+                _format_reasons(result.refined),
             )
             return result
 
