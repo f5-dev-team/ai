@@ -59,7 +59,7 @@ from src.service.modules.document_analysis.sources import AnalysisInput, normali
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "condition_extraction.md"
 SCHEMA_NAME = "scholarship_conditions"
 

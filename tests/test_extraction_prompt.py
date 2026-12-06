@@ -116,3 +116,95 @@ def test_schema_follows_strict_mode_rules():
         # strict 모드: 모든 키가 required이고 추가 키를 받지 않는다.
         assert schema["additionalProperties"] is False
         assert schema["required"] == list(schema["properties"])
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "제출 서류",
+        "서명",
+        "발급",
+        "면접",
+        "서류 심사",
+        "추천서 제출",
+        "근로 수칙",
+        "지급 횟수",
+        "남 또는 여",
+    ],
+)
+def test_prompt_excludes_documents_procedures_and_work_rules(phrase):
+    # v3(12/5 운영 60건): 서류·절차·수칙 문장이 조건으로 뽑혀 공고당 조건이 수십 개가 됐다.
+    assert phrase in _section("뽑지 않는 것")
+
+
+def test_prompt_tells_qualification_from_procedure_before_the_output_rules():
+    prompt = load_prompt()
+
+    assert "누가 지원할 수 있는가" in _section("먼저 가르기: 자격인가, 절차인가")
+    assert prompt.index("## 먼저 가르기") < prompt.index("## 출력")
+
+
+def test_prompt_writes_exclusions_as_text_with_a_wrong_example():
+    section = _section("값으로 옮기지 않는 경우")
+
+    assert "제외" in section and "불가" in section
+    assert "틀린 예" in section
+    assert "지원할 수 없다" in section
+
+
+def test_prompt_keeps_recommendation_only_when_it_is_the_qualification():
+    section = _section("값으로 옮기지 않는 경우")
+
+    assert "학과장이 추천한 자" in section
+    assert "추천서 제출" in section
+
+
+def test_prompt_does_not_split_mutually_exclusive_items_joined_by_and():
+    section = _section("나누지 않는 경우: 서로 다른 조건의 OR")
+
+    assert "기초생활수급자 및 차상위계층" in section
+    assert "동시에 해당할 수 없는" in section
+
+
+@pytest.mark.parametrize("phrase", ["우선 선발", "가산점", "소득 3구간 이하 우대"])
+def test_prompt_marks_preference_wording_as_optional(phrase):
+    assert phrase in load_prompt()
+
+
+def test_prompt_handles_ranges_the_way_the_backend_can_judge():
+    prompt = load_prompt()
+
+    # 학년은 값만 비교되므로 사이 값을 채우고, 소득의 ~ 범위는 Backend가 읽지 못해 TEXT로 둔다.
+    assert "`IN` [2, 3, 4]" in prompt
+    assert "`0~9구간`" in _section("field와 값")
+
+
+def test_prompt_follows_the_backend_department_rules():
+    section = _section("field와 값")
+
+    assert "IT융합대학 컴퓨터공학과" in section
+    assert "기악과만 선발" in section
+
+
+def test_prompt_does_not_turn_each_item_of_a_list_into_a_condition():
+    # 12/6 60건: 첨부의 국가 목록이 항목마다 EQ 필수 조건으로 뽑혔다.
+    section = _section("값으로 옮기지 않는 경우")
+
+    assert "항목마다 조건을 만들지 않는다" in section
+    for word in ("국가", "대학", "학과"):
+        assert word in section
+
+
+def test_prompt_says_nationality_is_not_a_residence_address():
+    section = _section("field와 값")
+
+    assert "국적·출신 국가는 주소지가 아니다" in section
+
+
+def test_prompt_keeps_grade_and_gpa_as_value_conditions_next_to_other_qualifications():
+    # "학적 + 다른 자격 → 구절 전체 TEXT"는 enrollmentStatus에만 쓴다.
+    section = _section("field와 값")
+
+    assert "위 규칙은 `enrollmentStatus`에만 쓴다" in section
+    assert "`grade` / `EQ` / 2" in section
+    assert "`previousSemesterGpa` / `GTE` / 3.5" in section
