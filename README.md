@@ -72,7 +72,13 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 - LLM은 OpenAI Chat Completions의 구조화 출력(JSON 스키마 strict)을 씁니다. 프롬프트는 `document_analysis/prompts/condition_extraction.md`입니다.
 - 뽑은 조건의 `sourceQuote`가 그 출처에 글자 그대로 있는지 확인하고(줄바꿈·연속 공백은 공백 하나로 맞춘 뒤 비교), 없으면 그 조건을 뺍니다. 본문 인용은 `sourceLocation: null`, 첨부 인용은 `documentId`와 페이지(PDF에서 한 페이지 안에 있을 때만)를 붙입니다.
 - 값의 뜻을 바꾸지 않는 표기만 계약에 맞춥니다: 정수 field의 `3.0` → `3`, 소득 구간 이상/이하의 `"4"` → `4`, `TEXT` 조건에 붙은 값 → `null`. 학점 인용문에 `3. 5`처럼 갈라진 숫자가 보이면 값을 추측하지 않고 `TEXT`로 낮춥니다. `gpaScale`은 그 숫자가 인용문에 적혀 있을 때만 남기고(`4.50`과 `4.5`는 같은 수), 없으면 `null`로 둡니다.
-- `requirementsComplete`는 첨부를 모두 읽었고, 모든 LLM 호출이 성공했고, 검증·대조에서 빠진 조건이 없을 때만 `true`입니다.
+- 후처리(`document_analysis/postprocess.py`): 대조를 통과한 조건을 규칙으로 한 번 더 거릅니다. LLM을 부르지 않고 조건의 인용문·설명·값만 봅니다.
+  - 뺍니다: 자격이 아닌 문장(제출 서류·서명·발급, 면접·심사·결과 안내, 근로 수칙·근로 시간, 지급 횟수), 아무도 걸러내지 않는 성별 조건(`남 또는 여`).
+  - 값 조건을 `TEXT`로 낮춥니다(`required`는 그대로): 제외 문장(`…는 선발 제외`), 다른 자격이 붙은 학적(`재학 중인 장애학생`), `…과만 선발`, `0~9구간` 같은 소득 범위, 절차나 우대 표현이 섞인 구절.
+  - 우대·우선 선발·가산점·배점은 `TEXT` + `required: false`로 바꿉니다.
+  - 수급·차상위 한 낱말만 필수로 뽑혔는데 원문에 `기초생활수급자 및 차상위계층`처럼 나열돼 있으면 나열 전체를 인용한 `other` 조건 하나로 바꿉니다.
+  - `2~4학년`이 `IN [2, 4]`로 나오면 `[2, 3, 4]`로 채웁니다.
+- `requirementsComplete`는 첨부를 모두 읽었고, 모든 LLM 호출이 성공했고, 검증·대조에서 빠진 조건이 없을 때만 `true`입니다. 후처리가 뺀 문장은 자격 조건이 아니므로 `false`로 만들지 않습니다.
 - 시간: 호출 하나는 최대 40초입니다. 분석 시작 뒤 80초가 지나면 새 호출을 하지 않고 그때까지의 조건으로 끝냅니다(`requirementsComplete: false`).
 - 오류: 429·5xx·연결 오류는 한 번만 다시 시도합니다. 그래도 실패하면 그 출처만 빠집니다. **시도한 호출이 모두 실패하면 `FAILED`** 입니다.
 - 환경변수
@@ -85,7 +91,7 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 | `LLM_REASONING_EFFORT` | 기본 `none` |
 
 - **`LLM_PROVIDER=mock`은 LLM을 부르지 않습니다.** 조건은 항상 0개이고 `requirementsComplete: false`입니다. 기동할 때 WARNING이 한 줄 남습니다. Backend는 이 응답도 "분석 완료"로 기록하고 같은 공고를 다시 분석하지 않으므로, mock 서버를 운영 Backend에 연결하면 안 됩니다.
-- 서버 로그에는 호출별 시간, 입력·출력 토큰 수, 뽑은 조건 수, 빠진 조건 수와 이유가 남습니다. 공고 본문, 인용문, API 키는 남기지 않습니다.
+- 서버 로그에는 호출별 시간, 입력·출력 토큰 수, 뽑은 조건 수, 빠진 조건 수와 이유, 후처리가 뺀 수(`noiseDropped`)와 규칙별 적용 수(`refined`)가 남습니다. 공고 본문, 인용문, API 키는 남기지 않습니다.
 - 테스트는 가짜 LLM만 쓰고 실제 API를 부르지 않습니다(`tests/conftest.py`가 `LLM_PROVIDER=mock`으로 고정합니다).
 
 ### 입력(본문과 첨부)
