@@ -24,7 +24,7 @@ from src.service.modules.document_analysis.schemas import (
     Requirement,
     SourceLocation,
 )
-from tests.contract_json import assert_same_json, load_fixture
+from tests.contract_json import NO_PERIOD, assert_same_json, load_fixture
 from tests.fakes import WAIT_SECONDS, BlockingAnalysis
 
 URL = "/api/ai/document-analyses"
@@ -35,6 +35,9 @@ RESULT_KEYS = {
     "processingStatus",
     "requirementsComplete",
     "requirements",
+    "applicationStartAt",
+    "applicationEndAt",
+    "applicationPeriodText",
 }
 SECRET_TEXT = "본문-표식-7f3a9c"
 
@@ -83,6 +86,7 @@ def empty_completed(analysis_id: str) -> dict:
         "processingStatus": "COMPLETED",
         "requirementsComplete": False,
         "requirements": [],
+        **NO_PERIOD,
     }
 
 
@@ -203,7 +207,9 @@ def test_get_after_post_returns_completed_empty_result(make_client):
     assert_same_json(get_analysis(client, analysis_id), empty_completed(analysis_id))
 
 
-def test_get_has_exactly_six_keys_while_running_and_when_completed(make_client, blocking_analysis):
+def test_get_has_only_contract_keys_while_running_and_when_completed(
+    make_client, blocking_analysis
+):
     client = make_client(analyze=blocking_analysis)
     analysis_id = post_analysis(client)
     assert blocking_analysis.started.wait(WAIT_SECONDS)
@@ -229,6 +235,7 @@ def test_get_while_running_returns_nulls(make_client, blocking_analysis):
             "processingStatus": "RUNNING",
             "requirementsComplete": None,
             "requirements": None,
+            **NO_PERIOD,
         },
     )
 
@@ -250,6 +257,7 @@ def test_get_after_analysis_exception_returns_failed_with_nulls(make_client):
             "processingStatus": "FAILED",
             "requirementsComplete": None,
             "requirements": None,
+            **NO_PERIOD,
         },
     )
 

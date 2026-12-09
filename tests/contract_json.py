@@ -6,6 +6,9 @@ from typing import Any
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
+# 신청 기간을 알 수 없을 때의 응답 키. 값이 없어도 키는 항상 나간다.
+NO_PERIOD = {"applicationStartAt": None, "applicationEndAt": None, "applicationPeriodText": None}
+
 
 def load_fixture(name: str) -> Any:
     return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))

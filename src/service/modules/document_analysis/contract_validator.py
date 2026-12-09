@@ -1,13 +1,19 @@
 """Backend 계약 검증기.
 
-분석 함수가 돌려준 조건을 Backend(f5-dev-team/backend develop 3cbcf13)와 같은 규칙으로
+분석 함수가 돌려준 조건을 Backend(f5-dev-team/backend develop dc8753f)와 같은 규칙으로
 하나씩 검사한다. Backend는 조건이 하나라도 규칙을 어기면 응답 전체를 버리고 그 공고를
 다시 분석하지 않는다. 여기서는 어긴 조건만 빼고 requirementsComplete를 false로 낮춘다.
+
+신청 기간(validate_application_period)은 응답에 하나뿐이라 조건처럼 빼지 않는다. 어긴 값만
+null로 비우고 requirementsComplete는 건드리지 않는다. Backend도 형식이 틀린 날짜를 null로
+저장한다(DocumentAnalysisState.recordApplicationPeriod).
 
 규칙의 출처
 - A: ScholarshipConditionRules.isValid, DocumentAnalysisRequirements.validate
 - B: JsonConfig (계약에 없는 키 거부, 타입 자동 변환 없음)
 - C: Backend 코드는 검사하지 않지만 저장이나 JSON 변환에서 실패하는 값
+- D: Backend는 받지만 팀이 정한 범위를 벗어난 값(priority 1~3, 날짜는 "YYYY-MM-DD"만)
+- P: DocumentAnalysisState.recordApplicationPeriod, parseApplicationDate
 
 이 모듈은 로그를 남기지 않고, 입력을 고치지 않고, 값을 보정하지 않는다("2"를 2로 바꾸지 않는다).
 뺀 조건의 기록에는 field, operator, 이유만 담는다. 공고 본문과 인용문은 담지 않는다.
@@ -17,6 +23,7 @@ import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
 from pydantic import ValidationError
@@ -46,6 +53,13 @@ MAX_PAGE = 2**31 - 1
 # expectedValue의 정수는 부호 있는 64비트 범위만 내보낸다. 파이썬 정수는 크기 제한이 없다.
 MIN_INTEGER = -(2**63)
 MAX_INTEGER = 2**63 - 1
+# priority 등급(12/9 팀 합의). Backend는 Integer면 범위를 보지 않고 저장한다.
+PRIORITIES = frozenset({1, 2, 3})
+# 신청 기간 날짜의 모양. Backend는 길이 10인 값을 LocalDate로 읽는다.
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# Backend는 KST 시각을 UTC로 바꾼 뒤 연도가 1000~9999인지 본다. 하루가 밀려도 범위 안에 있게 한다.
+MIN_PERIOD_YEAR = 1001
+MAX_PERIOD_YEAR = 9998
 
 _REQUIREMENT_FIELDS = (
     "field",
@@ -56,6 +70,7 @@ _REQUIREMENT_FIELDS = (
     "description",
     "source_quote",
     "source_location",
+    "priority",
 )
 _LOCATION_FIELDS = ("document_id", "page", "section")
 
@@ -80,6 +95,17 @@ class ValidationResult:
     requirements: list[Requirement]
     requirements_complete: bool
     rejected: list[RejectedRequirement]
+
+
+@dataclass(frozen=True)
+class PeriodValidation:
+    """응답으로 내보내도 되는 신청 기간 값. 어긴 값은 None이다."""
+
+    start: str | None
+    end: str | None
+    text: str | None
+    # 비운 이유(예: "format:application_end_at"). 값은 담지 않는다.
+    cleared: tuple[str, ...]
 
 
 class _Rejected(Exception):
@@ -118,6 +144,69 @@ def validate_requirements(
             )
     complete = requirements_complete is True and not rejected
     return ValidationResult(accepted, complete, rejected)
+
+
+def validate_application_period(start: object, end: object, text: object) -> PeriodValidation:
+    """신청 기간 세 값 가운데 계약에 맞는 것만 돌려준다. 어긴 값은 None으로 비운다.
+
+    날짜를 비워도 원문은 남긴다. 어떤 값이 들어와도 예외를 던지지 않는다.
+    """
+    cleared: list[str] = []
+    start_date = _period_date(start, "application_start_at", cleared)
+    end_date = _period_date(end, "application_end_at", cleared)
+    if start_date is not None and end_date is not None and start_date > end_date:
+        # P. Backend도 시작이 마감보다 늦으면 둘 다 버린다.
+        start_date = end_date = None
+        cleared.append("period_order")
+    return PeriodValidation(
+        start=None if start_date is None else start_date.isoformat(),
+        end=None if end_date is None else end_date.isoformat(),
+        text=_period_text(text, cleared),
+        cleared=tuple(cleared),
+    )
+
+
+def _period_date(value: object, name: str, cleared: list[str]) -> date | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        # B2. 문자열 자리에 다른 타입이 가면 Backend가 응답 전체를 버린다.
+        cleared.append(f"type:{name}")
+        return None
+    parsed = None
+    if _ISO_DATE.fullmatch(value):
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:  # 달력에 없는 날짜(2월 30일)
+            parsed = None
+    if parsed is None or not MIN_PERIOD_YEAR <= parsed.year <= MAX_PERIOD_YEAR:
+        # P, D. Backend는 이런 값을 null로 저장한다. AI는 "YYYY-MM-DD"만 내보낸다.
+        cleared.append(f"format:{name}")
+        return None
+    return parsed
+
+
+def _period_text(value: object, cleared: list[str]) -> str | None:
+    name = "application_period_text"
+    if value is None:
+        return None
+    if type(value) is not str:
+        cleared.append(f"type:{name}")
+        return None
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        # C2. 짝 없는 서러게이트는 JSON으로 내보낼 수 없다.
+        cleared.append(f"invalid_unicode:{name}")
+        return None
+    if value.strip() == "":
+        # P. Backend는 공백뿐인 원문을 저장하지 않는다.
+        cleared.append(f"blank:{name}")
+        return None
+    if size > MAX_TEXT_BYTES:
+        cleared.append(f"too_long:{name}")
+        return None
+    return value
 
 
 def _key_map(names: tuple[str, ...]) -> dict[str, str]:
@@ -190,6 +279,7 @@ def _check(raw: dict[str, object], document_ids: frozenset[str]) -> Requirement:
     required = raw["required"]
     description = raw["description"]
     source_quote = raw["source_quote"]
+    priority = raw["priority"]
 
     # B2. 타입 (자동 변환 없음), C2. 내보낼 수 없는 문자열
     _require_text(field, "field", optional=False)
@@ -204,6 +294,9 @@ def _check(raw: dict[str, object], document_ids: frozenset[str]) -> Requirement:
         raise _Rejected("type:gpa_scale")
     if type(scale) is float and not math.isfinite(scale):
         raise _Rejected("non_finite_number")
+    if priority is not None and type(priority) is not int:
+        # Backend의 priority는 Integer다. true, 2.0, "2"는 응답 전체를 버리게 만든다.
+        raise _Rejected("type:priority")
     _check_expected_value_type(expected)
     location = _check_location(raw["source_location"], document_ids)
 
@@ -219,6 +312,10 @@ def _check(raw: dict[str, object], document_ids: frozenset[str]) -> Requirement:
     _check_expected_value(field, operator, expected)
     if scale is not None and not _gpa_scale_is_valid(field, operator, expected, scale):
         raise _Rejected("gpa_scale")
+
+    # D. priority는 1, 2, 3 또는 null
+    if priority is not None and priority not in PRIORITIES:
+        raise _Rejected("priority")
 
     # C3
     if len(description.encode("utf-8")) > MAX_TEXT_BYTES:
@@ -237,6 +334,7 @@ def _check(raw: dict[str, object], document_ids: frozenset[str]) -> Requirement:
                 "description": description,
                 "source_quote": source_quote,
                 "source_location": location,
+                "priority": priority,
             }
         )
     except ValidationError:

@@ -1,0 +1,6 @@
+{"analysisId":"doc-501","scholarshipId":"1001","scholarshipVersion":1,
+"processingStatus":"COMPLETED","requirementsComplete":true,
+"applicationStartAt":"2026-12-01","applicationEndAt":"2026-12-10",
+"applicationPeriodText":"12월 모집","requirements":[
+{"field":"other","operator":"TEXT","expectedValue":null,"gpaScale":null,"required":true,
+"description":"추천서 필요","sourceQuote":null,"sourceLocation":null,"priority":3}]}

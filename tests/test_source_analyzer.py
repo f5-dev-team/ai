@@ -26,7 +26,7 @@ from src.service.modules.document_analysis.schemas import (
     Requirement,
 )
 from src.service.modules.document_analysis.sources import AnalysisInput, SourceKind, SourceLoader
-from tests.contract_json import assert_same_json, load_fixture
+from tests.contract_json import NO_PERIOD, assert_same_json, load_fixture
 from tests.fakes import WAIT_SECONDS
 from tests.llm_fakes import FakeLlmClient, cond, llm_error
 from tests.source_fakes import FakeStore, make_pdf
@@ -109,6 +109,7 @@ def test_api_returns_failed_when_nothing_could_be_read(make_client, tmp_path):
             "processingStatus": "FAILED",
             "requirementsComplete": None,
             "requirements": None,
+            **NO_PERIOD,
         },
     )
 
@@ -129,6 +130,7 @@ def test_api_returns_completed_empty_when_body_ok_and_attachment_failed(make_cli
             "processingStatus": "COMPLETED",
             "requirementsComplete": False,
             "requirements": [],
+            **NO_PERIOD,
         },
     )
 
@@ -214,6 +216,7 @@ def test_api_returns_extracted_conditions_in_contract_form(make_client, tmp_path
                     "description": "직전 학기 평점 3.5 이상(4.5 만점)",
                     "sourceQuote": "직전 학기 평점 4.5 만점 기준 3.5 이상",
                     "sourceLocation": None,
+                    "priority": None,
                 },
                 {
                     "field": "other",
@@ -228,8 +231,11 @@ def test_api_returns_extracted_conditions_in_contract_form(make_client, tmp_path
                         "page": 2,
                         "section": None,
                     },
+                    "priority": None,
                 },
             ],
+            # 신청 기간 추출은 아직 연결하지 않았다. 키만 나가고 값은 null이다.
+            **NO_PERIOD,
         },
     )
 
@@ -272,6 +278,7 @@ def test_api_returns_failed_when_every_llm_call_failed(make_client, tmp_path):
             "processingStatus": "FAILED",
             "requirementsComplete": None,
             "requirements": None,
+            **NO_PERIOD,
         },
     )
 

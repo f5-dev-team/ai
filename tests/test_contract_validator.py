@@ -5,7 +5,11 @@
 - B: JsonConfig (계약에 없는 키 거부, 타입 자동 변환 없음)
 - C: Backend 코드는 검사하지 않지만 저장이나 JSON 변환에서 실패하는 값
 
+- D: Backend는 받지만 팀이 정한 범위를 벗어난 값(priority 1~3, 날짜는 "YYYY-MM-DD"만)
+- P: DocumentAnalysisState.recordApplicationPeriod, parseApplicationDate
+
 "(Backend ...)"가 붙은 행은 f5-dev-team/backend develop 3cbcf13 테스트의 예시를 그대로 옮긴 것이다.
+D·P 행의 "(Backend ...)"는 dc8753f의 DocumentAnalysisIntegrationTest에서 옮겼다.
 """
 
 import copy
@@ -22,9 +26,12 @@ from src.service.modules.document_analysis.contract_validator import (
     FIELDS,
     MISSING_LABEL,
     OPERATORS,
+    PRIORITIES,
     UNLOGGABLE_LABEL,
+    PeriodValidation,
     ValidationResult,
     _to_decimal,
+    validate_application_period,
     validate_requirements,
 )
 from src.service.modules.document_analysis.schemas import Requirement, SourceLocation
@@ -201,6 +208,20 @@ VALID = [
     pytest.param(located(page=2**31 - 1), id="C4 page 2,147,483,647"),
     pytest.param(req(operator="EQ", expectedValue=2**63 - 1), id="C5 64비트 최댓값"),
     pytest.param(req(operator="EQ", expectedValue=-(2**63)), id="C5 64비트 최솟값"),
+    pytest.param(req(priority=None), id="D priority null (Backend storesOptionalPriority null)"),
+    pytest.param(req(priority=1), id="D priority 1"),
+    pytest.param(req(priority=2), id="D priority 2"),
+    pytest.param(
+        {
+            "field": "other",
+            "operator": "TEXT",
+            "expectedValue": None,
+            "required": True,
+            "description": "추천서 필요",
+            "priority": 3,
+        },
+        id="D priority 3 (Backend storesOptionalPriorityWithTheAnalyzedVersion)",
+    ),
 ]
 
 
@@ -426,6 +447,15 @@ INVALID = [
     pytest.param(located(page="2"), "type:source_location.page", id="B2 page 문자열"),
     pytest.param(located(page=True), "type:source_location.page", id="B2 page boolean"),
     pytest.param(located(section=1), "type:source_location.section", id="B2 section 숫자"),
+    pytest.param(req(priority="2"), "type:priority", id="B2 priority 문자열"),
+    pytest.param(req(priority=2.0), "type:priority", id="B2 priority 소수"),
+    pytest.param(req(priority=True), "type:priority", id="B2 priority boolean"),
+    pytest.param(req(priority=[2]), "type:priority", id="B2 priority 배열"),
+    # D. Backend는 받지만 팀이 정한 등급(1~3) 밖의 값
+    pytest.param(req(priority=0), "priority", id="D priority 0"),
+    pytest.param(req(priority=4), "priority", id="D priority 4"),
+    pytest.param(req(priority=-1), "priority", id="D priority 음수"),
+    pytest.param(req(priority=2**31), "priority", id="D priority Java Integer 범위 밖"),
     # C1. NaN, Infinity
     pytest.param(req(expectedValue=NAN), "non_finite_number", id="C1 expectedValue NaN"),
     pytest.param(req(expectedValue=INF), "non_finite_number", id="C1 expectedValue Infinity"),
@@ -805,3 +835,196 @@ def test_validator_knows_every_field_of_the_schema():
     # 스키마에 필드가 늘면 검증기도 함께 고쳐야 한다.
     assert set(_REQUIREMENT_FIELDS) == set(Requirement.model_fields)
     assert set(_LOCATION_FIELDS) == set(SourceLocation.model_fields)
+
+
+# ---------- priority ----------
+
+
+def test_priority_grades_are_one_to_three():
+    assert PRIORITIES == {1, 2, 3}
+
+
+def test_priority_survives_validation_for_schema_objects_and_dicts():
+    as_object = Requirement(
+        field="other", operator="TEXT", required=True, description="국가유공자 자녀", priority=1
+    )
+
+    result = validate([as_object, req(priority=3)])
+
+    assert result.rejected == []
+    assert [requirement.priority for requirement in result.requirements] == [1, 3]
+
+
+def test_requirement_without_priority_key_is_kept_with_null_priority():
+    # Backend storesOptionalPriorityWithTheAnalyzedVersion의 "omit" 경우
+    result = validate([req()])
+
+    assert result.rejected == []
+    assert result.requirements[0].priority is None
+
+
+def test_bad_priority_removes_only_that_requirement_and_lowers_complete():
+    result = validate([req(priority=2), req(priority=7), req(priority=3)])
+
+    assert [requirement.priority for requirement in result.requirements] == [2, 3]
+    assert reasons(result) == ["priority"]
+    assert result.requirements_complete is False
+
+
+def test_unvalidated_schema_object_with_bad_priority_is_rejected():
+    # model_construct는 검증을 건너뛴다. 검증기가 값을 다시 본다.
+    broken = Requirement.model_construct(
+        field="grade",
+        operator="GTE",
+        expected_value=3,
+        gpa_scale=None,
+        required=True,
+        description="3학년 이상",
+        source_quote=None,
+        source_location=None,
+        priority="1",
+    )
+
+    assert reasons(validate([broken])) == ["type:priority"]
+
+
+# ---------- 신청 기간 ----------
+
+
+def period(start=None, end=None, text=None) -> PeriodValidation:
+    return validate_application_period(start, end, text)
+
+
+def kept(start=None, end=None, text=None) -> PeriodValidation:
+    return PeriodValidation(start=start, end=end, text=text, cleared=())
+
+
+PERIOD_KEPT = [
+    pytest.param(
+        ("2026-12-01", "2026-12-10", "12월 모집"),
+        id="P 시작·마감·원문 (Backend storesApplicationPeriod 1행)",
+    ),
+    pytest.param((None, None, "상시모집"), id="P 원문만 (Backend 3행)"),
+    pytest.param((None, None, None), id="P 전부 null (Backend 4행)"),
+    pytest.param((None, "2026-12-18", "~ 2026.12.18.(금) 16시 까지"), id="P 마감만"),
+    pytest.param(("2026-03-02", None, "2026.3.2.부터 예산 소진 시까지"), id="P 시작만"),
+    pytest.param(("2026-12-10", "2026-12-10", "12.10. 하루"), id="P 시작과 마감이 같은 날"),
+    pytest.param(("2024-02-29", None, None), id="P 윤년 2월 29일"),
+    pytest.param((None, None, TEXT_AT_LIMIT), id="P 원문 65,535바이트"),
+]
+
+
+@pytest.mark.parametrize("values", PERIOD_KEPT)
+def test_period_within_the_contract_is_kept_unchanged(values):
+    assert period(*values) == kept(*values)
+
+
+PERIOD_CLEARED = [
+    # (입력, 남는 값, 비운 이유)
+    pytest.param(
+        ("2026-12-10", "2026-12-01", "기간 확인"),
+        (None, None, "기간 확인"),
+        ("period_order",),
+        id="P 시작 > 마감이면 둘 다 비움 (Backend 5행)",
+    ),
+    pytest.param(
+        ("12.1.", "2026-12-10", "기간 안내"),
+        (None, "2026-12-10", "기간 안내"),
+        ("format:application_start_at",),
+        id="P 날짜 모양이 아니면 그 값만 비움 (Backend 6행)",
+    ),
+    pytest.param(
+        ("2026-12-01T09:30:00+09:00", "2026-12-10", None),
+        (None, "2026-12-10", None),
+        ("format:application_start_at",),
+        id="D 시각이 붙은 값(Backend는 받지만 AI는 날짜만 낸다)",
+    ),
+    pytest.param(
+        ("2026-12-01", "2026-02-30", None),
+        ("2026-12-01", None, None),
+        ("format:application_end_at",),
+        id="P 달력에 없는 날짜",
+    ),
+    pytest.param(
+        ("2026-12-1", "2026/12/10", None),
+        (None, None, None),
+        ("format:application_start_at", "format:application_end_at"),
+        id="D 자릿수·구분자가 다름",
+    ),
+    pytest.param(
+        (" 2026-12-01", "2026-12-10 ", None),
+        (None, None, None),
+        ("format:application_start_at", "format:application_end_at"),
+        id="D 앞뒤 공백",
+    ),
+    pytest.param(
+        ("0999-12-31", "9999-12-31", None),
+        (None, None, None),
+        ("format:application_start_at", "format:application_end_at"),
+        id="P 연도 범위 밖",
+    ),
+    pytest.param(
+        (20261201, "2026-12-10", None),
+        (None, "2026-12-10", None),
+        ("type:application_start_at",),
+        id="B2 날짜 자리에 숫자",
+    ),
+    pytest.param(
+        ("2026-12-01", True, None),
+        ("2026-12-01", None, None),
+        ("type:application_end_at",),
+        id="B2 날짜 자리에 boolean",
+    ),
+    pytest.param(
+        (None, None, 1),
+        (None, None, None),
+        ("type:application_period_text",),
+        id="B2 원문 자리에 숫자",
+    ),
+    pytest.param(
+        ("2026-12-01", "2026-12-10", "   "),
+        ("2026-12-01", "2026-12-10", None),
+        ("blank:application_period_text",),
+        id="P 원문이 공백뿐",
+    ),
+    pytest.param(
+        (None, None, ""),
+        (None, None, None),
+        ("blank:application_period_text",),
+        id="P 원문이 빈 문자열",
+    ),
+    pytest.param(
+        (None, None, TEXT_AT_LIMIT + "가"),
+        (None, None, None),
+        ("too_long:application_period_text",),
+        id="P 원문 65,536바이트 이상",
+    ),
+    pytest.param(
+        (None, None, "신청\ud800기간"),
+        (None, None, None),
+        ("invalid_unicode:application_period_text",),
+        id="C2 원문에 짝 없는 서러게이트",
+    ),
+]
+
+
+@pytest.mark.parametrize(("values", "expected", "cleared"), PERIOD_CLEARED)
+def test_period_value_outside_the_contract_is_cleared_and_the_rest_kept(values, expected, cleared):
+    result = period(*values)
+
+    assert (result.start, result.end, result.text) == expected
+    assert result.cleared == cleared
+
+
+def test_period_reasons_never_contain_the_values():
+    result = period("비밀-시작", "비밀-마감", 12345)
+
+    assert all("비밀" not in reason and "12345" not in reason for reason in result.cleared)
+
+
+@pytest.mark.parametrize("value", [object(), [], {}, b"2026-12-01", 3.5, float("nan")])
+def test_period_validation_never_raises(value):
+    result = period(value, value, value)
+
+    assert (result.start, result.end, result.text) == (None, None, None)
+    assert len(result.cleared) == 3
