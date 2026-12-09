@@ -11,6 +11,7 @@ predictions_test.jsonl(test 단위별 정답과 확률. ROC Curve를 그릴 때 
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 from src.training.data.dataset import (
@@ -20,7 +21,7 @@ from src.training.data.dataset import (
     validate_splits,
 )
 from src.training.data.labels import ID_TO_LABEL, LABEL_TO_ID, LABELS
-from src.training.evaluate import compute_metrics, format_report, label_report
+from src.training.evaluate import MIN_SUPPORT, compute_metrics, format_report, label_report
 
 MODEL_NAME = "klue/roberta-base"
 
@@ -54,6 +55,23 @@ def notice_count(records: list[dict]) -> int | None:
     return len(notices) or None
 
 
+def best_checkpoint_metric(validation_records: list[dict]) -> tuple[str, bool]:
+    """가장 좋은 checkpoint를 고르는 기준 이름과 "클수록 좋은가".
+
+    validation에 평가할 수 있는 라벨(양성 MIN_SUPPORT개 이상)이 하나라도 있으면 macro_f1이다.
+    하나도 없으면 macro_f1이 nan이다. nan은 어떤 값보다도 크지 않아서 Trainer가 checkpoint를
+    하나도 고르지 못하고 마지막 epoch의 가중치를 말없이 저장한다. 그때는 validation loss로 고른다.
+    """
+    positives = Counter(
+        label for record in validation_records for label in set(record["labels"])
+    )
+
+    if any(positives[label] >= MIN_SUPPORT for label in LABELS):
+        return "macro_f1", True
+
+    return "loss", False
+
+
 def prediction_rows(records: list[dict], probabilities) -> list[dict]:
     """단위별 정답과 라벨별 확률. 문장은 넣지 않는다(unit_id로 원본과 맞춘다)."""
     return [
@@ -75,6 +93,14 @@ def main(argv: list[str] | None = None) -> None:
     splits = load_splits(args.data_dir)
     validate_splits(splits)
     print(label_count_table(splits))
+
+    best_metric, greater_is_better = best_checkpoint_metric(splits["validation"])
+
+    if best_metric != "macro_f1":
+        print(
+            f"validation에 양성이 {MIN_SUPPORT}개 이상인 라벨이 없어 macro_f1을 계산할 수 없다. "
+            "가장 좋은 checkpoint는 validation loss로 고른다."
+        )
 
     # 무거운 라이브러리는 여기서 불러온다(인자 해석과 데이터 검사는 이것 없이 돈다).
     from datasets import Dataset
@@ -120,8 +146,8 @@ def main(argv: list[str] | None = None) -> None:
         eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
-        metric_for_best_model="macro_f1",
-        greater_is_better=True,
+        metric_for_best_model=best_metric,
+        greater_is_better=greater_is_better,
         logging_steps=20,
         save_total_limit=1,
         report_to="none",

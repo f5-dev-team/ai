@@ -13,6 +13,7 @@ import pytest
 
 from src.training import train
 from src.training.data.labels import LABELS
+from src.training.evaluate import MIN_SUPPORT, compute_metrics
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -97,6 +98,48 @@ def test_notice_count():
 
     assert train.notice_count(records) == 2
     assert train.notice_count([{}, {"notice_id": None}]) is None
+
+
+def labeled(*labels):
+    return {"text": "지어낸 문장", "labels": list(labels)}
+
+
+def metric_values(records):
+    """Trainer가 epoch마다 받는 값(모델이 아무것도 양성으로 예측하지 않았을 때)."""
+    matrix = np.array([[int(label in row["labels"]) for label in LABELS] for row in records])
+    return compute_metrics((np.full(matrix.shape, -5.0), matrix))
+
+
+def test_best_checkpoint_is_chosen_by_macro_f1_when_a_label_can_be_evaluated():
+    # 한 라벨만 양성 5개(MIN_SUPPORT)여도 macro_f1은 숫자다 → 지금까지와 같은 기준
+    records = [labeled("ACADEMIC")] * MIN_SUPPORT + [labeled("PERIOD")] * 2 + [labeled()] * 10
+
+    assert train.best_checkpoint_metric(records) == ("macro_f1", True)
+    assert not np.isnan(metric_values(records)["macro_f1"])
+
+
+def test_best_checkpoint_falls_back_to_loss_when_no_label_can_be_evaluated():
+    # 모든 라벨이 양성 5개 미만이면 macro_f1이 nan이라 checkpoint를 고를 수 없다
+    records = (
+        [labeled("ACADEMIC")] * (MIN_SUPPORT - 1)
+        + [labeled("PERIOD", "ADMINISTRATIVE")] * (MIN_SUPPORT - 1)
+        + [labeled()] * 10
+    )
+
+    assert train.best_checkpoint_metric(records) == ("loss", False)
+    assert np.isnan(metric_values(records)["macro_f1"])
+
+
+def test_best_checkpoint_falls_back_to_loss_without_any_positive():
+    assert train.best_checkpoint_metric([labeled()] * 20) == ("loss", False)
+
+
+def test_best_checkpoint_counts_a_label_once_per_record():
+    # 한 행에 같은 라벨이 두 번 적혀 있어도 양성은 한 개다(평가 행렬과 같은 기준)
+    records = [labeled("ACADEMIC", "ACADEMIC")] * (MIN_SUPPORT - 1) + [labeled()] * 10
+
+    assert train.best_checkpoint_metric(records) == ("loss", False)
+    assert np.isnan(metric_values(records)["macro_f1"])
 
 
 def test_prediction_rows_keep_unit_id_labels_and_probabilities_without_text():
