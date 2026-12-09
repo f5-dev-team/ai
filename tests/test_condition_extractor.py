@@ -76,6 +76,7 @@ def test_conditions_are_converted_to_requirements():
                 description="3학년 이상",
                 source_quote="3학년 이상",
                 source_location=None,
+                priority=2,
             ),
             Requirement(
                 field="previousSemesterGpa",
@@ -86,9 +87,85 @@ def test_conditions_are_converted_to_requirements():
                 description="직전 학기 평점 3.5 이상",
                 source_quote="직전 학기 평점 4.5 만점 기준 3.5 이상",
                 source_location=None,
+                priority=2,
             ),
         ],
     )
+
+
+# ---------- priority: 후처리가 끝난 조건에 등급을 붙인다 ----------
+
+PRIORITY_BODY = (
+    "지원 자격: 3학년 이상 재학생. 국가유공자 본인 또는 자녀. "
+    "봉사활동 실적 우수자 우대. 타 장학금 수혜자 제외."
+)
+
+
+def test_each_requirement_gets_a_priority_grade(caplog):
+    llm = FakeLlmClient(
+        [
+            [
+                GRADE,
+                cond("국가유공자 본인 또는 자녀", description="국가유공자 본인 또는 자녀"),
+                cond("봉사활동 실적 우수자 우대", required=False, description="봉사활동 우수자"),
+                cond("타 장학금 수혜자 제외", description="타 장학금 수혜자는 지원할 수 없다"),
+            ]
+        ]
+    )
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(PRIORITY_BODY))
+
+    assert [(r.source_quote, r.priority) for r in output.requirements] == [
+        ("3학년 이상", 2),
+        ("국가유공자 본인 또는 자녀", 1),
+        ("봉사활동 실적 우수자 우대", 3),
+        ("타 장학금 수혜자 제외", 2),
+    ]
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+    # 로그에는 등급별 개수만 남는다.
+    assert "priority=1:1,2:2,3:1,null:0" in caplog.text
+    assert "국가유공자" not in caplog.text
+
+
+def test_priority_follows_required_after_postprocessing():
+    # LLM이 필수로 낸 우대 조건은 후처리가 required를 false로 낮춘다. 등급은 그 뒤의 값으로 정한다.
+    llm = FakeLlmClient([[cond("봉사활동 실적 우수자 우대", description="봉사활동 실적 우수자")]])
+
+    output = make_extractor(llm)(body_input(PRIORITY_BODY))
+
+    assert [(r.required, r.priority) for r in output.requirements] == [(False, 3)]
+
+
+def test_same_input_gets_the_same_priorities_every_run():
+    conditions = [
+        GRADE,
+        cond("국가유공자 본인 또는 자녀", description="국가유공자 본인 또는 자녀"),
+    ]
+
+    def run() -> list[int | None]:
+        output = make_extractor(FakeLlmClient([conditions]))(body_input(PRIORITY_BODY))
+        return [requirement.priority for requirement in output.requirements]
+
+    assert [run() for _ in range(3)] == [[2, 1]] * 3
+
+
+def test_duplicates_are_still_removed_before_priority_is_assigned():
+    duplicate = cond("국가유공자 본인 또는 자녀", description="국가유공자 본인 또는 자녀")
+    llm = FakeLlmClient([[duplicate, duplicate]])
+
+    output = make_extractor(llm)(body_input(PRIORITY_BODY))
+
+    assert [r.priority for r in output.requirements] == [1]
+
+
+def test_prompt_version_and_llm_schema_are_unchanged_by_priority():
+    # 등급은 코드가 정한다. LLM에는 묻지 않으므로 프롬프트와 출력 스키마는 v3 그대로다.
+    condition = build_json_schema()["properties"]["conditions"]["items"]
+
+    assert PROMPT_VERSION == "v3"
+    assert "priority" not in condition["properties"]
+    assert "priority" not in load_prompt()
 
 
 def test_llm_receives_prompt_unit_text_and_strict_schema():
@@ -321,6 +398,7 @@ def test_retryable_error_is_retried_once_and_can_succeed(kind, status):
                 required=True,
                 description="3학년 이상",
                 source_quote="3학년 이상",
+                priority=2,
             )
         ],
     )

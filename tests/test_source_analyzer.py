@@ -216,7 +216,7 @@ def test_api_returns_extracted_conditions_in_contract_form(make_client, tmp_path
                     "description": "직전 학기 평점 3.5 이상(4.5 만점)",
                     "sourceQuote": "직전 학기 평점 4.5 만점 기준 3.5 이상",
                     "sourceLocation": None,
-                    "priority": None,
+                    "priority": 2,
                 },
                 {
                     "field": "other",
@@ -231,7 +231,7 @@ def test_api_returns_extracted_conditions_in_contract_form(make_client, tmp_path
                         "page": 2,
                         "section": None,
                     },
-                    "priority": None,
+                    "priority": 2,
                 },
             ],
             # 신청 기간 추출은 아직 연결하지 않았다. 키만 나가고 값은 null이다.
