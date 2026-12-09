@@ -110,6 +110,46 @@ def test_broken_decimal_is_not_cut_as_a_list_number():
     assert len(units) == 2
 
 
+# 번호 앞 글이 이 정규식에 걸리면 날짜의 일부로 보고 자르지 않는다(바뀌면 안 되는 기준).
+DATE_PART_REFERENCE = re.compile(r"\d\.\s*$")
+
+
+@pytest.mark.parametrize(
+    ("before", "is_date_part"),
+    [
+        ("기간 5. ", True),
+        ("기간 5.   ", True),
+        ("기간 5.\t", True),
+        ("기간 5. ", True),  # 줄바꿈하지 않는 공백도 \s다
+        ("기간 5.　", True),  # 전각 공백
+        ("기간 ５. ", True),  # 전각 숫자는 \d에 든다
+        ("5. ", True),  # 글의 맨 앞
+        ("기간 ². ", False),  # 위첨자 2는 \d가 아니다
+        ("기간 ⑤. ", False),  # 원 숫자는 \d가 아니다
+        ("기간 5 . ", False),  # 숫자와 마침표 사이가 떨어져 있다
+        ("기간 5.가 ", False),  # 마침표 뒤에 공백이 아닌 글자가 있다
+        ("기간. ", False),
+        (". ", False),
+        (" ", False),
+    ],
+)
+def test_number_after_a_date_part_is_judged_like_the_reference_regex(before, is_date_part):
+    assert (DATE_PART_REFERENCE.search(before) is not None) is is_date_part
+
+    text = before + "7. 다음 항목"
+    cuts = DocumentPreprocessor._unit_cut_positions(text)
+
+    assert (len(before) not in cuts) is is_date_part
+
+
+def test_long_numbered_list_is_cut_at_every_number():
+    # 번호가 많아도 번호마다 앞 글 전체를 다시 훑지 않는다(결과는 번호 수와 같다)
+    items = [f"{index % 90 + 1}. 지어낸 항목" for index in range(3000)]
+    text = " ".join(items)
+
+    assert split_units(text, max_chars=8) == items
+
+
 def test_hyphen_and_middle_dot_inside_a_line_are_not_cut_points():
     middle = " 2026-1학기 09:00 - 18:00 국어 · 영어 "
     text = filler(50) + middle + filler(50) + " ※ 끝 " + filler(10)

@@ -25,9 +25,6 @@ class DocumentPreprocessor:
         r")"
     )
 
-    # "2026. 5. 6."의 "5.", "6."처럼 바로 앞이 "숫자."이면 목록 번호가 아니라 날짜다.
-    DATE_PART_PATTERN = re.compile(r"\d\.\s*$")
-
     @staticmethod
     def clean_text(text: str) -> str:
         text = text.replace("\r\n", "\n")
@@ -101,10 +98,18 @@ class DocumentPreprocessor:
         }
 
         for match in cls.UNIT_MARKER_PATTERN.finditer(text):
-            if match.group("number") and cls.DATE_PART_PATTERN.search(
-                    text[:match.start()]
-            ):
-                continue
+            if match.group("number"):
+                # "2026. 5. 6."의 "5.", "6."처럼 바로 앞이 "숫자."이면 목록 번호가 아니라 날짜다.
+                # 앞 글 전체에 정규식 \d\.\s*$ 를 대 보는 것과 결과가 같다(isspace는 \s,
+                # isdecimal은 \d와 같은 기준). 번호마다 앞 글을 복사해 훑지 않도록
+                # 번호 바로 앞의 공백만 거슬러 올라간다.
+                end = match.start()
+
+                while end > 0 and text[end - 1].isspace():
+                    end -= 1
+
+                if end >= 2 and text[end - 1] == "." and text[end - 2].isdecimal():
+                    continue
 
             cuts.add(match.start())
 
