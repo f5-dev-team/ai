@@ -1,156 +1,179 @@
+"""분류 모델 학습. 미리 나눠 둔 train/validation/test.jsonl을 읽는다(여기서 다시 나누지 않는다).
+
+ai/ 폴더(Colab에서는 clone한 폴더)에서 실행한다.
+
+  python -m src.training.train --data-dir <3개 파일이 있는 폴더> --output-dir <모델을 둘 폴더> \
+      --epochs 5 --batch-size 16 --lr 2e-5
+
+output-dir에 남는 것: 모델·토크나이저, metrics.json(라벨별 지표),
+predictions_test.jsonl(test 단위별 정답과 확률. ROC Curve를 그릴 때 쓴다).
+"""
+
+import argparse
+import json
 from pathlib import Path
 
-from datasets import Dataset
-from transformers import (
-    AutoModelForSequenceClassification,
-    AutoTokenizer,
-    DataCollatorWithPadding,
-    Trainer,
-    TrainingArguments,
-)
-
 from src.training.data.dataset import (
-    load_records,
+    label_count_table,
+    load_splits,
     prepare_records,
-    split_records,
+    validate_splits,
 )
-from src.training.data.labels import (
-    LABELS,
-    ID_TO_LABEL,
-    LABEL_TO_ID,
-)
-from src.training.evaluate import compute_metrics
-
+from src.training.data.labels import ID_TO_LABEL, LABEL_TO_ID, LABELS
+from src.training.evaluate import compute_metrics, format_report, label_report
 
 MODEL_NAME = "klue/roberta-base"
 
-DATASET_PATH = Path(
-    "data/training/dataset_v0.jsonl"
-)
-
-OUTPUT_DIR = Path(
-    "artifacts/models/scholarship-classifier-v0"
-)
-
-MAX_LENGTH = 128
+DEFAULT_OUTPUT_DIR = "artifacts/models/scholarship-classifier-v1"
 
 
-def tokenize_dataset(
-        dataset: Dataset,
-        tokenizer,
-) -> Dataset:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="자격조건 문장 Multi-label 분류 모델 학습")
+    parser.add_argument(
+        "--data-dir",
+        required=True,
+        help="train.jsonl, validation.jsonl, test.jsonl이 있는 폴더",
+    )
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--epochs", type=float, default=5.0)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--max-length", type=int, default=128)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--model-name",
+        default=MODEL_NAME,
+        help="사전학습 모델 이름 또는 로컬 폴더",
+    )
+    return parser.parse_args(argv)
+
+
+def notice_count(records: list[dict]) -> int | None:
+    """공고 수. notice_id가 없는 행뿐이면 None(표에 적지 않는다)."""
+    notices = {record["notice_id"] for record in records if record.get("notice_id") is not None}
+    return len(notices) or None
+
+
+def prediction_rows(records: list[dict], probabilities) -> list[dict]:
+    """단위별 정답과 라벨별 확률. 문장은 넣지 않는다(unit_id로 원본과 맞춘다)."""
+    return [
+        {
+            "unit_id": record.get("unit_id", index),
+            "labels": record["labels"],
+            "probabilities": {
+                label: round(float(row[position]), 6) for position, label in enumerate(LABELS)
+            },
+        }
+        for index, (record, row) in enumerate(zip(records, probabilities, strict=True))
+    ]
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+
+    # 데이터 검사를 먼저 한다. 잘못된 데이터면 모델을 내려받기 전에 멈춘다.
+    splits = load_splits(args.data_dir)
+    validate_splits(splits)
+    print(label_count_table(splits))
+
+    # 무거운 라이브러리는 여기서 불러온다(인자 해석과 데이터 검사는 이것 없이 돈다).
+    from datasets import Dataset
+    from scipy.special import expit
+    from transformers import (
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+        DataCollatorWithPadding,
+        Trainer,
+        TrainingArguments,
+    )
+
+    output_dir = Path(args.output_dir)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+
     def tokenize(batch):
-        return tokenizer(
-            batch["text"],
-            truncation=True,
-            max_length=MAX_LENGTH,
+        return tokenizer(batch["text"], truncation=True, max_length=args.max_length)
+
+    datasets = {
+        name: Dataset.from_list(prepare_records(records)).map(
+            tokenize,
+            batched=True,
+            remove_columns=["text", "group_id"],
         )
-
-    return dataset.map(
-        tokenize,
-        batched=True,
-        remove_columns=[
-            "text",
-            "group_id",
-        ],
-    )
-
-
-def main():
-    records = load_records(DATASET_PATH)
-    records = prepare_records(records)
-
-    train_records, validation_records, test_records = (
-        split_records(records)
-    )
-
-    print(f"Train: {len(train_records)}")
-    print(f"Validation: {len(validation_records)}")
-    print(f"Test: {len(test_records)}")
-
-    tokenizer = AutoTokenizer.from_pretrained(
-        MODEL_NAME
-    )
+        for name, records in splits.items()
+    }
 
     model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL_NAME,
+        args.model_name,
         num_labels=len(LABELS),
         id2label=ID_TO_LABEL,
         label2id=LABEL_TO_ID,
         problem_type="multi_label_classification",
     )
 
-    train_dataset = tokenize_dataset(
-        Dataset.from_list(train_records),
-        tokenizer,
-    )
-
-    validation_dataset = tokenize_dataset(
-        Dataset.from_list(validation_records),
-        tokenizer,
-    )
-
-    test_dataset = tokenize_dataset(
-        Dataset.from_list(test_records),
-        tokenizer,
-    )
-
-    data_collator = DataCollatorWithPadding(
-        tokenizer=tokenizer
-    )
-
     training_args = TrainingArguments(
-        output_dir=str(OUTPUT_DIR),
-        learning_rate=2e-5,
-        per_device_train_batch_size=4,
-        per_device_eval_batch_size=4,
-        num_train_epochs=1,
+        output_dir=str(output_dir),
+        learning_rate=args.lr,
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size,
+        num_train_epochs=args.epochs,
         weight_decay=0.01,
         eval_strategy="epoch",
         save_strategy="epoch",
         load_best_model_at_end=True,
         metric_for_best_model="macro_f1",
         greater_is_better=True,
-        logging_steps=1,
+        logging_steps=20,
         save_total_limit=1,
         report_to="none",
-        seed=42,
+        seed=args.seed,
     )
 
     trainer = Trainer(
         model=model,
         args=training_args,
-        train_dataset=train_dataset,
-        eval_dataset=validation_dataset,
-        data_collator=data_collator,
+        train_dataset=datasets["train"],
+        eval_dataset=datasets["validation"],
+        data_collator=DataCollatorWithPadding(tokenizer=tokenizer),
         compute_metrics=compute_metrics,
         processing_class=tokenizer,
     )
 
     trainer.train()
 
-    print("\n=== Validation ===")
-    print(trainer.evaluate())
+    reports = {}
+    test_probabilities = None
 
-    print("\n=== Test ===")
-    print(
-        trainer.evaluate(
-            eval_dataset=test_dataset,
-            metric_key_prefix="test",
-        )
+    for name in ("validation", "test"):
+        output = trainer.predict(datasets[name])
+        probabilities = expit(output.predictions)
+        reports[name] = label_report(output.label_ids, probabilities)
+        print()
+        print(format_report(name, reports[name], notices=notice_count(splits[name])))
+
+        if name == "test":
+            test_probabilities = probabilities
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    trainer.save_model(output_dir)
+    tokenizer.save_pretrained(output_dir)
+
+    metrics = {
+        "model_name": args.model_name,
+        "args": vars(args),
+        "rows": {name: len(records) for name, records in splits.items()},
+        "validation": reports["validation"],
+        "test": reports["test"],
+    }
+    (output_dir / "metrics.json").write_text(
+        json.dumps(metrics, ensure_ascii=False, indent=2),
+        encoding="utf-8",
     )
 
-    OUTPUT_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    with (output_dir / "predictions_test.jsonl").open("w", encoding="utf-8", newline="\n") as file:
+        for row in prediction_rows(splits["test"], test_probabilities):
+            file.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    trainer.save_model(OUTPUT_DIR)
-    tokenizer.save_pretrained(OUTPUT_DIR)
-
-    print(
-        f"\nModel saved: {OUTPUT_DIR}"
-    )
+    print(f"\nModel saved: {output_dir}")
 
 
 if __name__ == "__main__":
