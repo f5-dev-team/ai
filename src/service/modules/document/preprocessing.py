@@ -13,6 +13,21 @@ class DocumentPreprocessor:
         r"|\n(?=[□■▪●•※①②③④⑤⑥⑦⑧⑨⑩])"
     )
 
+    # split_units가 긴 단위를 다시 자를 때 항목의 시작으로 보는 기호.
+    # 본문은 줄바꿈 없이 한 줄로 오므로, 공백 뒤에 있으면 줄 중간이어도 자른다.
+    # "-", "·", "*", "~"는 범위·나열에도 쓰여서 넣지 않는다(줄바꿈이 있으면 거기서 잘린다).
+    UNIT_MARKER_PATTERN = re.compile(
+        r"(?<=\s)(?:"
+        r"[□■▪●•※○◯◦❍￭▶▷‣◈❐▢▣☞▸◾◉◆◇❖①-⑳]"
+        r"|(?P<number>\d{1,2}\.)(?=\s+\D)"
+        r"|\(\d{1,2}\)|\d{1,2}\)(?=\s)"
+        r"|\([가나다라마바사아]\)|[가나다라마바사아][.)](?=\s)"
+        r")"
+    )
+
+    # "2026. 5. 6."의 "5.", "6."처럼 바로 앞이 "숫자."이면 목록 번호가 아니라 날짜다.
+    DATE_PART_PATTERN = re.compile(r"\d\.\s*$")
+
     @staticmethod
     def clean_text(text: str) -> str:
         text = text.replace("\r\n", "\n")
@@ -54,6 +69,68 @@ class DocumentPreprocessor:
         ]
 
         return sentences
+
+    @classmethod
+    def split_units(
+            cls,
+            text: str,
+            max_chars: int = 120,
+    ) -> list[str]:
+        """분류 모델에 넣는 단위로 자른다. 학습 데이터와 추론이 같은 함수를 쓴다.
+
+        split_sentences 결과를 그대로 쓰되, max_chars를 넘는 단위만 줄바꿈과
+        목록 기호에서 다시 자르고 max_chars까지 이어 붙인다. 글자를 버리지 않는다
+        (공백을 빼면 split_sentences 결과와 같다). 자를 곳이 없는 긴 단위는 그대로 둔다.
+        """
+        units: list[str] = []
+
+        for sentence in cls.split_sentences(text):
+            if len(sentence) <= max_chars:
+                units.append(sentence)
+            else:
+                units.extend(cls._repack_unit(sentence, max_chars))
+
+        return units
+
+    @classmethod
+    def _unit_cut_positions(cls, text: str) -> list[int]:
+        cuts = {
+            index + 1
+            for index, char in enumerate(text)
+            if char == "\n"
+        }
+
+        for match in cls.UNIT_MARKER_PATTERN.finditer(text):
+            if match.group("number") and cls.DATE_PART_PATTERN.search(
+                    text[:match.start()]
+            ):
+                continue
+
+            cuts.add(match.start())
+
+        return sorted(cut for cut in cuts if 0 < cut < len(text))
+
+    @classmethod
+    def _repack_unit(cls, text: str, max_chars: int) -> list[str]:
+        cuts = cls._unit_cut_positions(text)
+        bounds = [0, *cuts, len(text)]
+
+        units: list[str] = []
+        current = ""
+
+        for start, end in zip(bounds, bounds[1:], strict=False):
+            piece = text[start:end]
+
+            if current.strip() and len((current + piece).strip()) > max_chars:
+                units.append(current.strip())
+                current = piece
+            else:
+                current += piece
+
+        if current.strip():
+            units.append(current.strip())
+
+        return units
 
     @classmethod
     def chunk_text(
