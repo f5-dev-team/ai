@@ -3,4 +3,5 @@
 {"field":"previousSemesterGpa","operator":"GTE","expectedValue":3.5,"gpaScale":4.5,"required":true,
 "description":"직전 학기 평점 3.5 이상(4.5 만점 기준)",
 "sourceQuote":"직전 학기 평점 4.5 만점 기준 3.5 이상(4.3 만점 기준 3.3 이상)",
-"sourceLocation":{"documentId":"3001","page":2,"section":"지원 자격"}}]}
+"sourceLocation":{"documentId":"3001","page":2,"section":"지원 자격"},"priority":null}],
+"applicationStartAt":null,"applicationEndAt":null,"applicationPeriodText":null}

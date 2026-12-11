@@ -44,6 +44,7 @@ from src.service.modules.document_analysis.contract_validator import (
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
 from src.service.modules.document_analysis.postprocess import refine as refine_requirement
 from src.service.modules.document_analysis.postprocess import refine_group
+from src.service.modules.document_analysis.priority import with_priority
 from src.service.modules.document_analysis.quotes import (
     SourceIndex,
     has_broken_decimal,
@@ -240,7 +241,8 @@ class ConditionExtractor:
             refined.update(rule for rule in grouped.applied if rule is not None)
             merged = len(collected) - len(grouped.requirements)
             collected = grouped.requirements
-        requirements = _remove_duplicates(collected)
+        # 등급은 후처리와 중복 제거가 끝난 조건에 붙인다. required가 낮춰진 조건이 3으로 가야 한다.
+        requirements = [with_priority(item) for item in _remove_duplicates(collected)]
         dropped = sum(sum(result.dropped.values()) for result in results)
         complete = (
             not self._always_incomplete
@@ -253,7 +255,8 @@ class ConditionExtractor:
             "조건 추출 완료 scholarshipId=%s version=%s model=%s effort=%s promptVersion=%s "
             "units=%d failed=%d notStarted=%d extracted=%d kept=%d dropped=%d downgraded=%d "
             "textCleared=%d gpaScaleCleared=%d deduped=%d complete=%s "
-            "inputTokens=%d outputTokens=%d seconds=%.3f noiseDropped=%d refined=%s merged=%d",
+            "inputTokens=%d outputTokens=%d seconds=%.3f noiseDropped=%d refined=%s merged=%d "
+            "priority=%s",
             analysis_input.scholarship_id,
             analysis_input.scholarship_version,
             self._llm.model,
@@ -276,6 +279,7 @@ class ConditionExtractor:
             sum(result.noise_dropped for result in results),
             _format_reasons(refined),
             merged,
+            _format_priorities(requirements),
         )
         return AnalysisOutput(requirements_complete=complete, requirements=requirements)
 
@@ -490,6 +494,14 @@ def _whole_float_to_int(value: object) -> object:
     if type(value) is float and value.is_integer():
         return int(value)
     return value
+
+
+def _format_priorities(requirements: list[Requirement]) -> str:
+    """등급별 개수만 적는다(예: "1:2,2:9,3:1,null:0"). 조건의 내용은 담지 않는다."""
+    counts = Counter(requirement.priority for requirement in requirements)
+    return ",".join(
+        f"{'null' if grade is None else grade}:{counts[grade]}" for grade in (1, 2, 3, None)
+    )
 
 
 def _remove_duplicates(requirements: list[Requirement]) -> list[Requirement]:

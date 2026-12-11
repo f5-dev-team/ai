@@ -2,5 +2,7 @@
   "scholarshipId": "1001",
   "scholarshipVersion": 2,
   "sourceText": "본문",
-  "documents": []
+  "documents": [],
+  "publishedDate": null,
+  "title": "장학 공고"
 }

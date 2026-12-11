@@ -12,7 +12,7 @@ from src.service.modules.document_analysis.schemas import (
     ProcessingStatus,
     Requirement,
 )
-from tests.contract_json import assert_same_json, load_fixture
+from tests.contract_json import NO_PERIOD, assert_same_json, load_fixture
 
 
 def dump(model) -> dict:
@@ -221,7 +221,7 @@ def test_accepted_rejects_values_outside_the_contract(changes):
         DocumentAnalysisAccepted.model_validate(body)
 
 
-def test_result_in_progress_serializes_all_six_keys_with_nulls():
+def test_result_in_progress_serializes_every_key_with_nulls():
     result = DocumentAnalysisResult(
         analysis_id="doc-501",
         scholarship_id="1001",
@@ -238,5 +238,94 @@ def test_result_in_progress_serializes_all_six_keys_with_nulls():
             "processingStatus": "RUNNING",
             "requirementsComplete": None,
             "requirements": None,
+            **NO_PERIOD,
         },
     )
+
+
+# ---------- 12/9 추가: 요청의 게시일·제목, 응답의 priority·신청 기간 ----------
+
+
+def test_request_reads_published_date_and_title():
+    request = DocumentAnalysisRequest.model_validate(load_fixture("document_analysis_request.json"))
+
+    assert request.published_date == "2023-12-08"
+    assert request.title == "장학 공고"
+
+
+def test_request_published_date_and_title_default_to_none():
+    body = request_body()
+    del body["publishedDate"]
+    del body["title"]
+
+    request = DocumentAnalysisRequest.model_validate(body)
+
+    assert request.published_date is None
+    assert request.title is None
+
+
+@pytest.mark.parametrize("value", [None, 20231208, 2023.12, True, ["2023-12-08"], {"y": 2023}])
+def test_request_reference_values_of_wrong_type_become_none_instead_of_422(value):
+    # 참고 값 때문에 요청을 거부하면 그 공고의 분석 전체가 실패한다.
+    request = DocumentAnalysisRequest.model_validate(request_body(publishedDate=value, title=value))
+
+    assert request.published_date is None
+    assert request.title is None
+
+
+@pytest.mark.parametrize("value", ["2023-12-08", "12.8.", ""])
+def test_request_keeps_published_date_text_as_received(value):
+    # 날짜 모양인지는 여기서 보지 않는다. 쓰는 쪽이 해석하고, 틀리면 없는 것으로 본다.
+    request = DocumentAnalysisRequest.model_validate(request_body(publishedDate=value))
+
+    assert request.published_date == value
+
+
+def test_backend_period_and_priority_example_round_trips_without_change():
+    original = load_fixture("document_analysis_result_period_priority.json")
+
+    result = DocumentAnalysisResult.model_validate(original)
+
+    assert_same_json(dump(result), original)
+    assert result.application_start_at == "2026-12-01"
+    assert result.application_end_at == "2026-12-10"
+    assert result.application_period_text == "12월 모집"
+    assert result.requirements[0].priority == 3
+
+
+@pytest.mark.parametrize("priority", [1, 2, 3, None])
+def test_priority_is_passed_through_unchanged(priority):
+    original = requirement_json(priority=priority)
+
+    assert_same_json(dump(Requirement.model_validate(original)), original)
+
+
+def test_priority_key_may_be_omitted_and_is_emitted_as_null():
+    original = requirement_json()
+    del original["priority"]
+
+    assert dump(Requirement.model_validate(original))["priority"] is None
+
+
+@pytest.mark.parametrize("priority", ["2", 2.0, True, [2]])
+def test_requirement_rejects_priority_that_is_not_an_integer(priority):
+    # Backend의 priority는 Integer다. 다른 타입은 응답 전체를 버리게 만든다.
+    with pytest.raises(ValidationError):
+        Requirement.model_validate(requirement_json(priority=priority))
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"applicationStartAt": 20261201},
+        {"applicationEndAt": ["2026-12-10"]},
+        {"applicationPeriodText": 1},
+        {"applicationPeriod": "12월 모집"},
+    ],
+)
+def test_result_rejects_period_values_outside_the_contract(changes):
+    body = load_fixture("document_analysis_result_empty.json")
+    body.update(changes)
+
+    with pytest.raises(ValidationError):
+        DocumentAnalysisResult.model_validate(body)

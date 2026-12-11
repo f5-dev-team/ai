@@ -15,6 +15,7 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     StrictStr,
+    field_validator,
     model_validator,
 )
 from pydantic.alias_generators import to_camel
@@ -51,6 +52,15 @@ class DocumentAnalysisRequest(_RequestModel):
     scholarship_version: StrictInt
     source_text: str | None = None
     documents: list[AnalysisDocument]
+    # 게시일("YYYY-MM-DD")과 제목. 신청 기간의 연도를 정할 때만 쓰는 참고 값이다.
+    published_date: str | None = None
+    title: str | None = None
+
+    @field_validator("published_date", "title", mode="before")
+    @classmethod
+    def _ignore_non_text(cls, value: object) -> object:
+        # 참고 값의 타입이 달라도 요청을 거부하지 않는다. 거부하면 그 공고의 분석 전체가 실패한다.
+        return value if isinstance(value, str) else None
 
     @model_validator(mode="after")
     def _require_text_or_documents(self) -> "DocumentAnalysisRequest":
@@ -79,6 +89,8 @@ class Requirement(_ResponseModel):
     description: str
     source_quote: str | None = None
     source_location: SourceLocation | None = None
+    # 표시 순서 등급. 1 대상 여부를 가르는 핵심 조건, 2 나머지 필수, 3 우대·가점, None 못 정함
+    priority: StrictInt | None = None
 
 
 class DocumentAnalysisAccepted(_ResponseModel):
@@ -89,7 +101,7 @@ class DocumentAnalysisAccepted(_ResponseModel):
 
 
 class DocumentAnalysisResult(_ResponseModel):
-    """GET 200 응답. 진행 중이거나 FAILED이면 아래 두 값은 null이다."""
+    """GET 200 응답. 진행 중이거나 FAILED이면 requirements_complete 아래의 값은 모두 null이다."""
 
     analysis_id: str = Field(pattern=ANALYSIS_ID_PATTERN)
     scholarship_id: str
@@ -97,3 +109,7 @@ class DocumentAnalysisResult(_ResponseModel):
     processing_status: ProcessingStatus
     requirements_complete: StrictBool | None = None
     requirements: list[Requirement] | None = None
+    # 신청 기간. 날짜는 "YYYY-MM-DD", 원문은 공고의 구절 그대로. 알 수 없으면 null
+    application_start_at: StrictStr | None = None
+    application_end_at: StrictStr | None = None
+    application_period_text: StrictStr | None = None
