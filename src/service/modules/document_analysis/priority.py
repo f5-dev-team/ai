@@ -17,12 +17,8 @@ Backend(dc8753f, AnalysisService.findEvidence)는 TEXT 조건의 priority만 정
 
 import re
 
-# 우대 표지, 제외 표지, 서류 이름은 후처리와 같은 정규식을 쓴다. 따로 두면 한쪽만 고쳐져 어긋난다.
-from src.service.modules.document_analysis.postprocess import (
-    _DOCUMENT,
-    _EXCLUSION,
-    _PREFERENCE,
-)
+# 우대 표지와 제외 표지는 후처리와 같은 정규식을 쓴다. 따로 두면 한쪽만 고쳐져 어긋난다.
+from src.service.modules.document_analysis.postprocess import _EXCLUSION, _PREFERENCE
 from src.service.modules.document_analysis.schemas import Requirement
 
 CORE = 1
@@ -50,6 +46,35 @@ _TARGET_GROUP = re.compile(
 _NOT_TARGET = re.compile(
     r"수혜|중복|이중\s*(?:수혜|지원|지급|수급)|금지(?![원급])|참석|\d\s*시간|->|→|⇒"
 )
+# 서류 이름. 후처리의 _DOCUMENT와 같은 낱말이다(tests/test_priority.py가 두 목록이 같은지 본다).
+# 여기서는 "서류 이름이 있는가"만 필요하므로 낱말만 찾는다. _DOCUMENT는 이름 앞뒤 글자까지 잡으려고
+# 반복 패턴을 두는데, 공백 없이 긴 구절에서는 검색 시간이 길이의 제곱으로 늘어난다.
+DOCUMENT_NAMES = (
+    "증명서",
+    "확인서",
+    "등본",
+    "초본",
+    "신청서",
+    "동의서",
+    "서약서",
+    "추천서",
+    "계획서",
+    "소개서",
+    "명세서",
+    "통지서",
+    "납부서",
+    "원서",
+    "학생증",
+    "신분증",
+    "등록증",
+    "사본",
+    "원본",
+    "서류",
+    "증빙",
+    "양식",
+    "서식",
+)
+_DOCUMENT_NAME = re.compile("|".join(DOCUMENT_NAMES))
 # 본인 주소지 조건을 담는 field. 지역 장학회는 거주지가 대상 여부를 가른다.
 _RESIDENCE_FIELD = "residenceAddress"
 
@@ -70,7 +95,7 @@ def assign_priority(requirement: Requirement) -> int | None:
         return REQUIRED
     if requirement.field == _RESIDENCE_FIELD:
         return CORE
-    if _DOCUMENT.search(quote):
+    if _DOCUMENT_NAME.search(quote):
         # "수급자 증명서"처럼 서류를 말하는 구절의 낱말은 자격이 아닐 수 있다.
         return REQUIRED
     if _TARGET_GROUP.search(quote):

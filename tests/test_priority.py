@@ -3,14 +3,19 @@
 예시 구절은 12/9 기준 공고 60건의 저장 결과에서 나온 표현을 줄여 옮긴 것이다.
 """
 
+import time
+
 import pytest
 
 from src.service.modules.document_analysis.contract_validator import (
     PRIORITIES,
     validate_requirements,
 )
+from src.service.modules.document_analysis.postprocess import _DOCUMENT
 from src.service.modules.document_analysis.priority import (
+    _DOCUMENT_NAME,
     CORE,
+    DOCUMENT_NAMES,
     PREFERRED,
     REQUIRED,
     assign_priority,
@@ -260,3 +265,55 @@ def test_every_grade_passes_the_contract_validator():
 
     assert result.rejected == []
     assert [requirement.priority for requirement in result.requirements] == [1, 2, 3, None]
+
+
+# ---------- 서류 이름 검사 (PR #19 리뷰: 긴 구절에서 검색 시간이 제곱으로 늘던 것) ----------
+
+
+def test_document_names_are_the_same_words_as_the_postprocess_pattern():
+    # 후처리의 _DOCUMENT 끝에 있는 서류 이름 목록과 같아야 한다. 한쪽만 고치면 이 테스트가 알린다.
+    names = _DOCUMENT.pattern.rsplit("(?:", 1)[1].split(")", 1)[0].split("|")
+
+    assert sorted(DOCUMENT_NAMES) == sorted(names)
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "기초생활수급자 또는 차상위계층 증명서(대상자에 한함)",
+        "장애인복지카드(장애인증명서) 사본 1부",
+        "보호연장 및 보호종료청년으로 관련 증빙서류 제출할 수 있는 자",
+        "주민등록등본상 1년 이상 거주",
+        "장학금신청서, 개인정보동의서, 통장사본",
+        "소정 양식의 추천서",
+        "국가유공자 또는 북한이탈주민",
+        "대한민국국적을소지한자중지원대상대학의재학생",
+        "직전 학기 평점 4.5 만점 기준 3.5 이상",
+        "",
+    ],
+)
+def test_document_name_check_agrees_with_the_postprocess_pattern(quote):
+    assert bool(_DOCUMENT_NAME.search(quote)) == bool(_DOCUMENT.search(quote))
+
+
+def test_document_name_pattern_has_nothing_to_backtrack_over():
+    # 반복이나 묶음이 없는 낱말 나열이면 검색 시간이 구절 길이에 비례한다.
+    assert not set("*+?{}[]()\\") & set(_DOCUMENT_NAME.pattern)
+
+
+@pytest.mark.parametrize("size", [1_000, 2_000, 8_000, 20_000])
+def test_long_quote_without_spaces_or_document_name_is_graded_quickly(size):
+    # 리뷰의 예시: 공백도 서류 이름도 없는 긴 구절. 고치기 전에는 8,000자에 2초가 넘게 걸렸다.
+    requirement = text("가" * size)
+
+    started = time.perf_counter()
+    grade = assign_priority(requirement)
+    elapsed = time.perf_counter() - started
+
+    assert grade == REQUIRED
+    assert elapsed < 0.5
+
+
+def test_document_name_at_the_end_of_a_long_quote_is_still_found():
+    assert assign_priority(text("가" * 8_000 + "기초생활수급자증명서")) == REQUIRED
+    assert assign_priority(text("가" * 8_000 + "기초생활수급자")) == CORE
