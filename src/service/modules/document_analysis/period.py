@@ -230,19 +230,22 @@ def _with_start_year(
     start = _make(year, first)
     if second is None:
         return start, None
-    end = _make(second.year or year, second)
-    if second.year is None and start is not None and end is not None and end < start:
-        # 해를 넘기는 기간: 2026.12.20 ~ 1.5
-        end = _make(year + 1, second)
-    return start, end
+    if second.year is not None:
+        return start, _make(second.year, second)
+    # 마감에 연도가 없다. 해를 넘기는지는 날짜를 만들기 전에 월·일 순서로 정한다.
+    # 만든 날짜로 비교하면 "2027.12.20 ~ 2.29"의 마감이 2027년에 없는 날짜라 비교하지 못한다.
+    end_year = year + 1 if _month_day(second) < _month_day(first) else year
+    return start, _make(end_year, second)
 
 
 def _with_end_year(first: _Token, second: _Token, year: int) -> tuple[date | None, date | None]:
-    end = _make(year, second)
-    start = _make(year, first)
-    if start is not None and end is not None and start > end:
-        start = _make(year - 1, first)
-    return start, end
+    # 시작에 연도가 없다. 시작의 월·일이 마감보다 뒤면 전 해에 시작한 기간이다: 12.20 ~ 2027.1.5
+    start_year = year - 1 if _month_day(first) > _month_day(second) else year
+    return _make(start_year, first), _make(year, second)
+
+
+def _month_day(token: _Token) -> tuple[int, int]:
+    return token.month, token.day
 
 
 def _weekdays_agree(tokens: Sequence[_Token], dates: tuple[date | None, date | None]) -> bool:

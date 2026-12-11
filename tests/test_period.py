@@ -64,6 +64,34 @@ def test_end_before_the_start_rolls_over_to_the_next_year():
     assert dates("2026년 12월 14일 ~ 1월 4일") == (date(2026, 12, 14), date(2027, 1, 4))
 
 
+@pytest.mark.parametrize(
+    ("quote", "expected"),
+    [
+        # PR #19 리뷰의 예시: 물려받는 해에는 없고 해를 넘기면 있는 2월 29일
+        ("2027.12.20. ~ 2.29.", (date(2027, 12, 20), date(2028, 2, 29))),
+        ("2.29. ~ 2029.1.5.", (date(2028, 2, 29), date(2029, 1, 5))),
+        # 해를 넘긴 뒤에도 없는 날짜는 None
+        ("2026.12.20. ~ 2.29.", (date(2026, 12, 20), None)),
+        ("2.29. ~ 2028.1.5.", (None, date(2028, 1, 5))),
+        # 해를 넘기지 않는 2월 29일
+        ("2028.2.1. ~ 2.29.", (date(2028, 2, 1), date(2028, 2, 29))),
+        ("2.29. ~ 2028.3.5.", (date(2028, 2, 29), date(2028, 3, 5))),
+        ("2027.2.1. ~ 2.29.", (date(2027, 2, 1), None)),
+        # 시작이 없는 날짜여도 마감의 해 넘김은 월·일 순서로 정해진다
+        ("2026.2.30. ~ 1.5.", (None, date(2027, 1, 5))),
+    ],
+)
+def test_rollover_is_decided_by_month_and_day_before_the_date_is_built(quote, expected):
+    assert dates(quote) == expected
+
+
+def test_rollover_to_a_leap_day_with_the_year_from_the_published_date():
+    assert dates("12.20. ~ 2.29.", published=date(2027, 12, 1)) == (
+        date(2027, 12, 20),
+        date(2028, 2, 29),
+    )
+
+
 def test_start_without_a_year_follows_the_end_year():
     assert dates("12.1. ~ 2026.12.18.") == (date(2026, 12, 1), date(2026, 12, 18))
     assert dates("12.20. ~ 2027.1.5.") == (date(2026, 12, 20), date(2027, 1, 5))
