@@ -774,6 +774,77 @@ def test_group_rule_lowers_every_required_value_condition_of_the_field_and_nothi
     assert refined.requirements == [optional, lowered(low), text, age, lowered(same), lowered(high)]
 
 
+# 값의 형식이 계약에 맞지 않는 조건. 공고 단위 규칙의 판단에서 빼고 그대로 둔다.
+MALFORMED = [
+    pytest.param(
+        # PR #24 리뷰: 글자 경계값 때문에 정상 조건까지 TEXT가 되면 계약 검사의 거름이 사라진다.
+        [req("만 30세 이상", "age", "GTE", 30), req("만 39세 이하", "age", "LTE", "39")],
+        id="LTE의 값이 글자",
+    ),
+    pytest.param(
+        [req("3학년 이상", "grade", "GTE", 3), req("3학년", "grade", "EQ", "3")],
+        id="숫자 field의 EQ 값이 글자",
+    ),
+    pytest.param(
+        [req("3학년 이상", "grade", "GTE", 3), req("1~2학년", "grade", "IN", [])],
+        id="IN의 값이 빈 목록",
+    ),
+    pytest.param(
+        [req("3학년 이상", "grade", "GTE", 3), req("1학년", "grade", "IN", 1)],
+        id="IN의 값이 목록이 아님",
+    ),
+    pytest.param(
+        [req("3학년 이상", "grade", "GTE", 3), req("1,2학년", "grade", "EQ", [1, 2])],
+        id="EQ의 값이 목록",
+    ),
+    pytest.param(
+        [req("3학년 이상", "grade", "GTE", 3), req("1학년", "grade", "EQ", None)],
+        id="EQ의 값이 없음",
+    ),
+    pytest.param(
+        [req("1,2학년", "grade", "IN", [1, "2"]), req("3학년 이상", "grade", "GTE", 3)],
+        id="IN에 숫자와 글자가 섞임",
+    ),
+    pytest.param(
+        [
+            req("간호학과", "department", "EQ", "간호학과"),
+            req("3학년 이상", "department", "GTE", 3),
+        ],
+        id="글자 field에 GTE",
+    ),
+    pytest.param(
+        [
+            req("경주시", "residenceAddress", "EQ", "경주시"),
+            req("포항시", "residenceAddress", "EQ", 7),
+        ],
+        id="글자 field의 EQ 값이 숫자",
+    ),
+]
+
+
+@pytest.mark.parametrize("requirements", MALFORMED)
+def test_group_rule_ignores_a_condition_whose_value_breaks_the_contract(requirements):
+    refined = refine_group(requirements)
+
+    assert refined.requirements == requirements
+    assert refined.applied == (None,) * len(requirements)
+    # 틀린 조건은 계약 검사가 거르고 requirementsComplete를 false로 만든다(전과 같다).
+    checked = validate_requirements(refined.requirements, True, set())
+    assert len(checked.rejected) == 1
+    assert checked.requirements_complete is False
+
+
+def test_group_rule_still_judges_the_well_formed_conditions_next_to_a_malformed_one():
+    low = req("1~2학년 대상", "grade", "IN", [1, 2])
+    high = req("3학년 이상", "grade", "GTE", 3)
+    malformed = req("4학년 이하", "grade", "LTE", "4")
+
+    refined = refine_group([low, malformed, high])
+
+    assert refined.applied == (Rule.CONFLICTING_VALUES, None, Rule.CONFLICTING_VALUES)
+    assert refined.requirements == [lowered(low), malformed, lowered(high)]
+
+
 def test_gpa_scale_is_cleared_when_the_group_rule_lowers_a_gpa_condition():
     high = req("평점 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5)
     low = req("평점 3.0 이하", "cumulativeGpa", "LTE", 3.0, scale=4.5)

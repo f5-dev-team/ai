@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
+from src.service.modules.document_analysis.contract_validator import has_valid_expected_value
 from src.service.modules.document_analysis.schemas import Requirement
 
 
@@ -253,6 +254,10 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
       부적격이 된다. 모든 field에서 본다.
     - 값이 서로 다르다(`grade GTE 3`과 `grade GTE 1`): 대상 집단에 따라 갈린 기준이다. 학년만 본다.
 
+    값의 형식이 계약에 맞지 않는 조건(`age LTE "39"`, `grade EQ "3"`, 빈 `IN`)은 판단에 넣지 않고
+    그대로 둔다. 계약 검사가 그 조건을 빼고 requirementsComplete를 낮춰야 하는데, 여기서 함께 낮추면
+    정상 조건까지 TEXT가 되고 둘 다 계약을 통과해 버린다.
+
     낮추는 조건 가운데 같은 출처의 EQ 값이 VALUE_LIST_MIN종 이상이면(대상 국가 목록이
     `residenceAddress EQ` 141개로 뽑힌 경우) 목록으로 보고 TEXT 조건 하나로 합친다.
     인용문은 원문에 있어야 하므로 첫 항목의 것을 쓴다. _VALUE_LIST_FIELDS에서만 합친다.
@@ -262,7 +267,13 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
     removed: set[int] = set()
     by_field: dict[str, list[int]] = {}
     for position, requirement in enumerate(requirements):
-        if requirement.required and requirement.operator != "TEXT":
+        if (
+            requirement.required
+            and requirement.operator != "TEXT"
+            and has_valid_expected_value(
+                requirement.field, requirement.operator, requirement.expected_value
+            )
+        ):
             by_field.setdefault(requirement.field, []).append(position)
     for field, members in by_field.items():
         rule = _group_rule(field, [requirements[position] for position in members])

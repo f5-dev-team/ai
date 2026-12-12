@@ -1066,6 +1066,19 @@ def test_conditions_lowered_by_the_group_rule_with_the_same_quote_are_kept_once(
     assert output.requirements_complete is True
 
 
+def test_malformed_value_does_not_lower_a_valid_condition_and_is_left_to_the_contract_validator():
+    # PR #24 리뷰: 글자로 온 경계값("39")은 계약 검사가 거른다. 공고 단위 후처리가 이 조건 때문에
+    # 정상 조건까지 TEXT로 낮추면 둘 다 계약을 통과해 requirementsComplete가 true로 남는다.
+    conditions = [cond("3학년 이상", "age", "GTE", 30), cond("재학생", "age", "LTE", "39")]
+
+    output = make_extractor(FakeLlmClient([conditions]))(body_input())
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    assert [(r.field, r.reason) for r in checked.rejected] == [("age", "expected_value")]
+    assert [(r.operator, r.expected_value) for r in checked.requirements] == [("GTE", 30)]
+    assert checked.requirements_complete is False
+
+
 def test_conditions_lowered_by_the_group_rule_keep_their_own_quotes():
     # 12/12 운영 33번: 대상 집단별 학년 기준이 필수 값 조건 여러 개로 나뉘어 전원 부적격이 됐다.
     conditions = [
