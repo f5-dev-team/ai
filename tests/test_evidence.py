@@ -412,6 +412,37 @@ def test_prompt_states_the_rules_the_code_relies_on():
     assert "따르지 않는다" in prompt
 
 
+def test_prompt_version_is_v3():
+    assert evidence.PROMPT_VERSION == "v3"
+
+
+def test_prompt_defines_status_by_whether_the_condition_blocks_the_application():
+    """12/12 실제 실행: 휴학생 제외 조건에 재학생을 줬더니 작은 모델이 NOT_MET을 냈다.
+
+    status가 "기준에 맞는가"로만 적혀 있으면 제외 조건에서 방향이 뒤집힌다.
+    """
+    status_section = load_prompt().split("## status", 1)[1].split("## 학생 정보 읽는 법", 1)[0]
+
+    assert "이 조건 때문에 학생의 지원이 막히는가" in status_section
+    assert "제외 조건이면 제외 대상이 **아니다**" in status_section
+    assert "제외 조건이면 제외 대상**이다**" in status_section
+    rows = [line for line in status_section.splitlines() if line.startswith("| 휴학생은")]
+    assert [row.split("|")[2].strip() for row in rows] == ["재학", "휴학"]
+    assert ["`MET`" in rows[0], "`NOT_MET`" in rows[1]] == [True, True]
+
+
+def test_prompt_tells_how_to_word_the_reason_of_an_exclusion_condition():
+    reason_section = load_prompt().split("## reason", 1)[1].split("## 원문 조각과", 1)[0]
+
+    assert "휴학생 제외 조건에 해당하지 않아 지원에는 문제가 없어 보여요" in reason_section
+    assert "지원이 어려울 가능성이 높아요" in reason_section
+
+
+def test_no_evidence_sentence_is_polite_informal():
+    assert NO_EVIDENCE_REASON == "판단에 필요한 근거를 원문에서 찾지 못했어요."
+    assert evidence.NO_STUDENT_VALUE_REASON.endswith("주세요.")
+
+
 def test_prompt_examples_pass_the_verification():
     """프롬프트의 예시 출력들은 예시 입력의 조각과 학생 정보로 확인했을 때 그대로 통과해야 한다."""
     prompt = load_prompt()

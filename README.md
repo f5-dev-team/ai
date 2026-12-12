@@ -48,6 +48,7 @@ python -m uvicorn src.service.main:app --reload --port 8000
 | GET | `/health` | 서버 상태 확인 |
 | POST | `/api/ai/document-analyses` | 공고 문서 분석을 등록한다. 분석이 끝나기를 기다리지 않고 **202**와 `analysisId`를 바로 돌려준다 |
 | GET | `/api/ai/document-analyses/{analysisId}` | 분석 상태와 결과를 돌려준다. 모르는 `analysisId`는 404 |
+| POST | `/api/ai/condition-analyses` | 공고의 `TEXT` 조건마다 의견(`MET`·`NOT_MET`·`NEEDS_REVIEW`), 이유, 원문 근거를 **200**으로 돌려준다. 색인이 없는 공고는 404, 조건을 하나도 처리하지 못하면 503 |
 
 요청 예시(Backend가 보내는 형식)와 응답 예시는 `tests/fixtures/`에 있습니다.
 

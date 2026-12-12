@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # 근거를 찾지 못했거나 의견을 내지 못한 조건의 이유. 화면에 그대로 보이는 문장이다.
 # Backend는 빈 reason을 받지 않는다.
-NO_EVIDENCE_REASON = "판정에 필요한 근거를 찾지 못했습니다."
+NO_EVIDENCE_REASON = "판단에 필요한 근거를 원문에서 찾지 못했어요."
 
 
 class IndexNotFoundError(Exception):

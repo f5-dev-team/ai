@@ -41,7 +41,7 @@ from src.service.modules.condition_analysis.service import fallback_result
 from src.service.modules.document_analysis.schemas import SourceLocation
 from src.service.modules.document_analysis.sources import normalize_whitespace
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "evidence.md"
 SCHEMA_NAME = "condition_opinion"
 

@@ -146,7 +146,7 @@ def test_condition_without_an_opinion_is_filled_with_the_fixed_reason():
         "reason": NO_EVIDENCE_REASON,
         "evidence": [],
     }
-    assert NO_EVIDENCE_REASON == "판정에 필요한 근거를 찾지 못했습니다."
+    assert NO_EVIDENCE_REASON == "판단에 필요한 근거를 원문에서 찾지 못했어요."
     assert accepted(request, response) is None
 
 

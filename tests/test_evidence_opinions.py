@@ -780,7 +780,7 @@ def test_log_has_counts_but_no_texts_or_student_values(index, make_opinions, cap
     assert "errors=timeout:1" in message
     assert "met=1 notMet=0 needsReview=0 downgraded=0" in message
     assert "droppedQuotes=not_in_passages:1" in message
-    assert "model=fake-model prompt=v2" in message
+    assert "model=fake-model prompt=v3" in message
     secrets = (
         INCOME,
         RECOMMEND,
