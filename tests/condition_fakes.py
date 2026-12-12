@@ -19,9 +19,11 @@ class FakeEmbedder:
         self.model = model
         self.fail = fail
         self.calls: list[list[str]] = []
+        self.timeouts: list[float | None] = []
 
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+    def embed(self, texts: Sequence[str], timeout: float | None = None) -> list[list[float]]:
         self.calls.append(list(texts))
+        self.timeouts.append(timeout)
         if self.fail:
             raise EmbeddingError("FakeFailure")
         return [_vector(text) for text in texts]

@@ -2,6 +2,8 @@
 
 요청 → 색인 확인 → 조건마다 의견(이유와 근거) → 응답
 
+의견을 만드는 방법은 밖에서 넣는다. 서버는 요청 단위 함수(opinions.py의 EvidenceOpinions)를 넣는다.
+
 의견을 내지 못한 조건은 "확인 필요, 근거 없음"으로 채운다. Backend는 요청한 조건마다 결과가 정확히
 하나씩 있어야 응답을 받는다. 조건 하나가 실패했다고 응답 전체를 실패시키면 다른 조건의 의견까지
 버려진다.
@@ -14,7 +16,7 @@ AnalysisUnavailableError(503)다. Backend는 200이 아니면 그 공고의 조�
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Protocol
 
 from src.service.modules.condition_analysis.schemas import (
@@ -55,6 +57,9 @@ class NoIndex:
 
 # 조건 하나의 의견. 내지 못하면 None을 돌려주거나 예외를 낸다.
 OpinionFn = Callable[[ConditionAnalysisRequest, ConditionInput], ConditionResult | None]
+# 요청 하나의 의견 전부(조건 id → 결과). 의견을 내지 못한 조건은 넣지 않는다.
+# 조건들을 한꺼번에 다뤄야 할 때 쓴다(검색 한 번, LLM 호출 여러 개를 동시에).
+OpinionsFn = Callable[[ConditionAnalysisRequest], Mapping[str, ConditionResult | None]]
 
 ConditionAnalyzeFn = Callable[[ConditionAnalysisRequest], ConditionAnalysisResponse]
 
@@ -79,9 +84,12 @@ class ConditionAnalyzer:
         index: ChunkIndex | None = None,
         opinion: OpinionFn = no_opinion,
         clock: Callable[[], float] = time.monotonic,
+        opinions: OpinionsFn | None = None,
     ) -> None:
+        """opinions를 주면 요청 단위로 의견을 받고, 없으면 opinion을 조건마다 부른다."""
         self._index = index or NoIndex()
         self._opinion = opinion
+        self._opinions = opinions
         self._clock = clock
 
     def __call__(self, request: ConditionAnalysisRequest) -> ConditionAnalysisResponse:
@@ -96,10 +104,11 @@ class ConditionAnalyzer:
             )
             raise IndexNotFoundError(f"색인이 없습니다 scholarshipId={scholarship_id}")
 
+        answers = self._answers(request)
         results: list[ConditionResult] = []
         failed = 0
         for condition in request.conditions:
-            result = self._one(request, condition)
+            result = answers.get(condition.condition_id)
             if result is None:
                 failed += 1
                 result = fallback_result(condition.condition_id)
@@ -124,20 +133,47 @@ class ConditionAnalyzer:
             scholarship_id=scholarship_id, scholarship_version=version, results=results
         )
 
-    def _one(
-        self, request: ConditionAnalysisRequest, condition: ConditionInput
+    def _answers(self, request: ConditionAnalysisRequest) -> dict[str, ConditionResult | None]:
+        """조건 id → 결과. 의견을 내지 못한 조건은 None이거나 들어 있지 않다."""
+        if self._opinions is None:
+            return {
+                condition.condition_id: self._checked(
+                    request, condition, lambda c=condition: self._opinion(request, c)
+                )
+                for condition in request.conditions
+            }
+        try:
+            given = self._opinions(request)
+        except Exception as exc:
+            self._log_failure(request, exc)
+            return {}
+        return {
+            condition.condition_id: self._checked(
+                request, condition, lambda c=condition: given.get(c.condition_id)
+            )
+            for condition in request.conditions
+        }
+
+    def _log_failure(self, request: ConditionAnalysisRequest, exc: Exception) -> None:
+        # 오류 메시지에는 공고 본문이나 학생 정보가 섞일 수 있어 종류만 남긴다.
+        logger.warning(
+            "조건 의견 실패 scholarshipId=%s version=%s errorType=%s",
+            request.scholarship_id,
+            request.scholarship_version,
+            type(exc).__name__,
+        )
+
+    def _checked(
+        self,
+        request: ConditionAnalysisRequest,
+        condition: ConditionInput,
+        get: Callable[[], ConditionResult | None],
     ) -> ConditionResult | None:
         """조건 하나의 결과. 의견을 내지 못했으면 None."""
         try:
-            result = self._opinion(request, condition)
+            result = get()
         except Exception as exc:  # 조건 하나의 오류로 다른 조건의 의견을 버리지 않는다
-            # 오류 메시지에는 공고 본문이나 학생 정보가 섞일 수 있어 종류만 남긴다.
-            logger.warning(
-                "조건 의견 실패 scholarshipId=%s version=%s errorType=%s",
-                request.scholarship_id,
-                request.scholarship_version,
-                type(exc).__name__,
-            )
+            self._log_failure(request, exc)
             return None
         if result is None:
             return None

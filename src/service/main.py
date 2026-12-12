@@ -5,10 +5,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from src.common import config
 from src.service.api.condition_analyses import router as condition_analyses_router
 from src.service.api.document_analyses import router as document_analyses_router
 from src.service.api.health import router as health_router
 from src.service.modules.condition_analysis.ingest import SourceIndexer
+from src.service.modules.condition_analysis.opinions import EvidenceOpinions
 from src.service.modules.condition_analysis.service import ConditionAnalyzeFn, ConditionAnalyzer
 from src.service.modules.condition_analysis.setup import build_default_index
 from src.service.modules.document_analysis.analyzer import (
@@ -17,6 +19,7 @@ from src.service.modules.document_analysis.analyzer import (
     build_default_analyzer,
 )
 from src.service.modules.document_analysis.jobs import AnalysisJobs
+from src.service.modules.document_analysis.llm import build_llm_client
 
 
 def create_app(
@@ -67,10 +70,15 @@ def build_default_app() -> FastAPI:
     if index is None:
         return create_app(analyze=build_default_analyzer())
     indexer = SourceIndexer(index)
+    # 조건 의견은 조건 추출과 같은 LLM 설정을 쓴다. SDK는 처음 부를 때 만든다.
+    opinions = EvidenceOpinions(
+        index,
+        build_llm_client(config.LLM_PROVIDER, config.LLM_MODEL, config.LLM_REASONING_EFFORT),
+    )
     return create_app(
         analyze=build_default_analyzer(on_sources=indexer.submit),
-        condition_analyze=ConditionAnalyzer(index),
-        on_shutdown=[indexer.shutdown],
+        condition_analyze=ConditionAnalyzer(index, opinions=opinions),
+        on_shutdown=[indexer.shutdown, opinions.shutdown],
     )
 
 

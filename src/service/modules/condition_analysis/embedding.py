@@ -25,8 +25,11 @@ class EmbeddingError(Exception):
 class Embedder(Protocol):
     model: str
 
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        """글마다 벡터 하나를 같은 순서로 돌려준다. 실패하면 EmbeddingError."""
+    def embed(self, texts: Sequence[str], timeout: float | None = None) -> list[list[float]]:
+        """글마다 벡터 하나를 같은 순서로 돌려준다. 실패하면 EmbeddingError.
+
+        timeout을 주면 호출 한 번의 제한 시간으로 쓴다(조건 분석은 시간 예산이 짧다).
+        """
         ...
 
 
@@ -51,15 +54,14 @@ class OpenAiEmbedder:
         # 색인 적재 스레드와 요청 스레드가 함께 쓴다.
         self._lock = threading.Lock()
 
-    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+    def embed(self, texts: Sequence[str], timeout: float | None = None) -> list[list[float]]:
         vectors: list[list[float]] = []
+        limit = self._timeout if timeout is None else timeout
         try:
             sdk = self._get_sdk()
             for start in range(0, len(texts), BATCH_SIZE):
                 batch = list(texts[start : start + BATCH_SIZE])
-                response = sdk.embeddings.create(
-                    model=self.model, input=batch, timeout=self._timeout
-                )
+                response = sdk.embeddings.create(model=self.model, input=batch, timeout=limit)
                 # 응답의 순서는 index로 확인한다.
                 ordered = sorted(response.data, key=lambda item: item.index)
                 vectors.extend(list(item.embedding) for item in ordered)

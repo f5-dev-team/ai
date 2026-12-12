@@ -37,6 +37,7 @@ from src.service.modules.document_analysis.schemas import (
 from src.service.modules.document_analysis.sources import SourceLoader
 from tests.condition_fakes import FakeEmbedder
 from tests.fakes import WAIT_SECONDS
+from tests.llm_fakes import FakeLlmClient
 from tests.source_fakes import FakeStore, body_source, make_input, pdf_source
 
 DOCUMENT_URL = "/api/ai/document-analyses"
@@ -313,6 +314,8 @@ def server_settings(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
     monkeypatch.setattr(config, "EMBEDDING_MODEL", "fake-embedding")
     monkeypatch.setattr(setup, "OpenAiEmbedder", fake_embedder)
+    # 서버 조립은 조건 의견용 LLM도 만든다. 가짜로 바꿔 실제 SDK를 만들지 않게 한다.
+    monkeypatch.setattr(main, "build_llm_client", lambda provider, model, effort: FakeLlmClient())
     return embedders
 
 

@@ -1,0 +1,650 @@
+"""조건 의견 만들기: 색인 → 조각 → LLM(가짜) → 대조 → 응답.
+
+실제 Chroma를 임시 폴더에 열고, 임베딩과 LLM은 가짜를 쓴다(네트워크 없음).
+응답이 Backend 검사를 통과하는지, 시간 제한·캐시·동시 호출이 정한 대로 도는지 확인한다.
+"""
+
+import json
+import logging
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.common import config
+from src.service import main
+from src.service.main import create_app
+from src.service.modules.condition_analysis import opinions as opinions_module
+from src.service.modules.condition_analysis import setup
+from src.service.modules.condition_analysis.chunker import split_sources
+from src.service.modules.condition_analysis.evidence import SCHEMA_NAME, load_prompt
+from src.service.modules.condition_analysis.index import ChromaIndex
+from src.service.modules.condition_analysis.opinions import EvidenceOpinions, OpinionCache
+from src.service.modules.condition_analysis.schemas import (
+    ConditionAnalysisRequest,
+    ConditionResult,
+    ConditionStatus,
+)
+from src.service.modules.condition_analysis.service import NO_EVIDENCE_REASON, ConditionAnalyzer
+from src.service.modules.document_analysis.analyzer import SourceAnalyzer
+from src.service.modules.document_analysis.llm import LlmErrorKind
+from src.service.modules.document_analysis.sources import SourceLoader, normalize_whitespace
+from tests.backend_condition_rules import backend_rejection
+from tests.condition_fakes import FakeEmbedder
+from tests.fakes import WAIT_SECONDS
+from tests.llm_fakes import FakeLlmClient, LlmCall, llm_error
+from tests.source_fakes import FakeStore, body_source, pdf_source
+from tests.test_condition_analyses_api import URL, make_request
+
+OPINIONS_LOGGER = opinions_module.__name__
+BODY = (
+    "□ 지원자격 가. 학과장이 추천한 자 나. 학자금 지원구간 4구간 이하 또는 차상위계층 "
+    "※ 추천서는 학과 사무실에서 발급 □ 선발제외대상 - 휴학생"
+)
+ATTACHMENT_PAGES = [
+    "□ 제출서류\n- 학과장 추천서 1부(소정 양식)",
+    "□ 유의사항\n- 지원구간은 2026년 1학기 한국장학재단 산정 결과를 기준으로 한다.",
+]
+DOCUMENT_IDS = frozenset({"731"})
+# make_request()의 두 조건을 가리키는 표지(조건 설명). 사용자 메시지에서 그 조건에만 나온다.
+INCOME = "학자금 지원구간 4구간 이하이거나 차상위계층"
+RECOMMEND = "학과장의 추천을 받은 사람"
+INCOME_REASON = (
+    "학자금 지원구간 4구간 이하이거나 차상위계층인 학생이 대상입니다. 지원구간을 확인해 주세요."
+)
+RECOMMEND_REASON = "학과장의 추천을 받은 학생이 대상입니다. 추천을 받았는지 직접 확인해 주세요."
+
+
+def reply(reason: str, *quotes: str) -> str:
+    return json.dumps({"reason": reason, "quotes": list(quotes)}, ensure_ascii=False)
+
+
+INCOME_REPLY = reply(
+    INCOME_REASON,
+    "학자금 지원구간 4구간 이하 또는 차상위계층",
+    "지원구간은 2026년 1학기 한국장학재단 산정 결과를 기준으로 한다.",
+)
+RECOMMEND_REPLY = reply(RECOMMEND_REASON, "학과장이 추천한 자", "※ 추천서는 학과 사무실에서 발급")
+
+
+def good_llm(**kwargs) -> FakeLlmClient:
+    return FakeLlmClient(by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [RECOMMEND_REPLY]}, **kwargs)
+
+
+@pytest.fixture
+def embedder() -> FakeEmbedder:
+    return FakeEmbedder()
+
+
+@pytest.fixture
+def index(tmp_path: Path, embedder: FakeEmbedder) -> ChromaIndex:
+    """make_request()의 공고(1024, 버전 3)가 색인된 상태."""
+    index = ChromaIndex(tmp_path / "chroma", embedder)
+    index.replace(
+        "1024", 3, split_sources([body_source(BODY), pdf_source("731", ATTACHMENT_PAGES)])
+    )
+    embedder.calls.clear()
+    embedder.timeouts.clear()
+    return index
+
+
+@pytest.fixture
+def make_opinions(index: ChromaIndex):
+    """EvidenceOpinions를 만들고, 테스트가 끝나면 작업 스레드를 정리한다."""
+    made: list[EvidenceOpinions] = []
+
+    def _make(llm, **kwargs) -> EvidenceOpinions:
+        made.append(EvidenceOpinions(index, llm, **kwargs))
+        return made[-1]
+
+    yield _make
+    for opinions in made:
+        opinions.shutdown()
+
+
+def post(index: ChromaIndex, opinions: EvidenceOpinions, request: dict):
+    app = create_app(condition_analyze=ConditionAnalyzer(index, opinions=opinions))
+    with TestClient(app, follow_redirects=False) as client:
+        return client.post(URL, json=request)
+
+
+def by_id(response) -> dict[str, dict]:
+    return {result["conditionId"]: result for result in response.json()["results"]}
+
+
+def assert_backend_accepts(request: dict, response) -> None:
+    rejection = backend_rejection(
+        request, response.json(), body=normalize_whitespace(BODY), document_ids=DOCUMENT_IDS
+    )
+    assert rejection is None, rejection
+
+
+# ---------- 정상 흐름 ----------
+
+
+def test_reasons_and_verified_evidence_reach_the_response(index, make_opinions):
+    request = make_request()
+
+    response = post(index, make_opinions(good_llm()), request)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "scholarshipId": "1024",
+        "scholarshipVersion": 3,
+        "results": [
+            {
+                "conditionId": "58211",
+                "status": "NEEDS_REVIEW",
+                "reason": INCOME_REASON,
+                "evidence": [
+                    {
+                        "quote": "학자금 지원구간 4구간 이하 또는 차상위계층",
+                        "sourceLocation": {"documentId": None, "page": None, "section": None},
+                    },
+                    {
+                        "quote": "지원구간은 2026년 1학기 한국장학재단 산정 결과를 기준으로 한다.",
+                        "sourceLocation": {"documentId": "731", "page": 2, "section": None},
+                    },
+                ],
+            },
+            {
+                "conditionId": "58212",
+                "status": "NEEDS_REVIEW",
+                "reason": RECOMMEND_REASON,
+                "evidence": [
+                    {
+                        "quote": "학과장이 추천한 자",
+                        "sourceLocation": {"documentId": None, "page": None, "section": None},
+                    },
+                    {
+                        "quote": "※ 추천서는 학과 사무실에서 발급",
+                        "sourceLocation": {"documentId": None, "page": None, "section": None},
+                    },
+                ],
+            },
+        ],
+    }
+    assert_backend_accepts(request, response)
+
+
+def test_llm_gets_the_prompt_the_schema_and_one_call_per_condition(index, make_opinions, embedder):
+    llm = good_llm()
+
+    post(index, make_opinions(llm), make_request())
+
+    assert len(llm.calls) == 2
+    for call in llm.calls:
+        assert call.system == load_prompt()
+        assert call.schema_name == SCHEMA_NAME
+        assert call.json_schema["additionalProperties"] is False
+        assert 0 < call.timeout <= opinions_module.CALL_TIMEOUT_SECONDS
+        # 조건의 인용문이 든 조각이 항상 들어 있다.
+        assert "[조각 1 · 본문]" in call.user
+    # 조각 찾기는 요청의 조건 전체를 임베딩 호출 한 번으로 한다.
+    assert len(embedder.calls) == 1
+    assert len(embedder.calls[0]) == 2
+    assert 0 < embedder.timeouts[0] <= opinions_module.SEARCH_TIMEOUT_SECONDS
+
+
+def test_status_is_always_needs_review(index, make_opinions):
+    # LLM이 판정을 섞어 보내도 쓰지 않는다.
+    answer = json.dumps(
+        {"reason": RECOMMEND_REASON, "quotes": ["학과장이 추천한 자"], "status": "MET"},
+        ensure_ascii=False,
+    )
+    llm = FakeLlmClient(by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [answer]})
+
+    response = post(index, make_opinions(llm), make_request())
+
+    assert {result["status"] for result in response.json()["results"]} == {"NEEDS_REVIEW"}
+
+
+def test_student_values_are_never_sent_to_the_llm(index, make_opinions):
+    llm = good_llm()
+    profile = {
+        "incomeAssessment": {"status": "CALCULATED", "bracket": "BRACKET_7_VALUE"},
+        "specialEligibility": "NEAR_POOR_VALUE",
+    }
+
+    response = post(index, make_opinions(llm), make_request(studentProfile=profile))
+
+    assert response.status_code == 200
+    for call in llm.calls:
+        assert "BRACKET_7_VALUE" not in call.user
+        assert "NEAR_POOR_VALUE" not in call.user
+        assert "CALCULATED" not in call.user
+        # 항목의 이름만 간다.
+        assert "incomeAssessment, specialEligibility" in call.user
+
+
+# ---------- 근거 대조 ----------
+
+
+def test_quote_that_is_not_in_the_notice_is_dropped(index, make_opinions):
+    llm = FakeLlmClient(
+        by_marker={
+            INCOME: [INCOME_REPLY],
+            RECOMMEND: [
+                reply(RECOMMEND_REASON, "학과장 또는 지도교수가 추천한 자", "학과장이 추천한 자")
+            ],
+        }
+    )
+    request = make_request()
+
+    response = post(index, make_opinions(llm), request)
+
+    assert [item["quote"] for item in by_id(response)["58212"]["evidence"]] == [
+        "학과장이 추천한 자"
+    ]
+    assert_backend_accepts(request, response)
+
+
+def test_condition_with_no_verified_quote_gets_the_fixed_reason(index, make_opinions):
+    llm = FakeLlmClient(
+        by_marker={
+            INCOME: [INCOME_REPLY],
+            RECOMMEND: [reply(RECOMMEND_REASON, "학과장 또는 지도교수가 추천한 자")],
+        }
+    )
+    request = make_request()
+
+    response = post(index, make_opinions(llm), request)
+
+    assert response.status_code == 200
+    assert by_id(response)["58212"] == {
+        "conditionId": "58212",
+        "status": "NEEDS_REVIEW",
+        "reason": NO_EVIDENCE_REASON,
+        "evidence": [],
+    }
+    assert by_id(response)["58211"]["evidence"]
+    assert_backend_accepts(request, response)
+
+
+def test_quote_across_a_chunk_boundary_is_given_with_its_neighbour(tmp_path, make_opinions):
+    # 공백 없이 길게 이어진 글은 글자 수로 잘린다. 인용문이 그 자리에 걸쳐 있다.
+    long_text = "가" * 1190 + "신청자격은재학생으로서직전학기평점삼점오이상인자로한다"
+    index = ChromaIndex(tmp_path / "long", FakeEmbedder())
+    chunks = split_sources([body_source(long_text)])
+    index.replace("1024", 3, chunks)
+    quote = "재학생으로서직전학기평점삼점오이상"
+    assert len(chunks) == 2
+    assert not any(quote in chunk.text for chunk in chunks)
+    request = make_request(
+        conditions=[
+            {"conditionId": "1", "field": "other", "description": "평점 조건", "sourceQuote": quote}
+        ]
+    )
+    llm = FakeLlmClient([reply("직전 학기 평점 기준이 있습니다. 성적을 확인해 주세요.", quote)])
+    opinions = EvidenceOpinions(index, llm)
+    try:
+        response = post(index, opinions, request)
+    finally:
+        opinions.shutdown()
+
+    assert response.status_code == 200, response.text
+    assert [item["quote"] for item in by_id(response)["1"]["evidence"]] == [quote]
+    # Backend가 대조하는 본문에 그 구절이 그대로 있다.
+    assert backend_rejection(request, response.json(), body=long_text) is None
+
+
+# ---------- 실패 ----------
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        llm_error(LlmErrorKind.TIMEOUT),
+        llm_error(LlmErrorKind.RATE_LIMIT, 429),
+        RuntimeError("예상하지 못한 오류"),
+        "JSON이 아닌 출력",
+        '{"reason": "", "quotes": ["학과장이 추천한 자"]}',
+    ],
+)
+def test_one_failed_condition_does_not_lose_the_others(index, make_opinions, outcome):
+    llm = FakeLlmClient(by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [outcome]})
+    request = make_request()
+
+    response = post(index, make_opinions(llm), request)
+
+    assert response.status_code == 200, response.text
+    results = by_id(response)
+    assert results["58211"]["reason"] == INCOME_REASON
+    assert (results["58212"]["reason"], results["58212"]["evidence"]) == (NO_EVIDENCE_REASON, [])
+    assert_backend_accepts(request, response)
+    # 재시도하지 않는다.
+    assert len(llm.calls) == 2
+
+
+def test_all_conditions_failing_is_503(index, make_opinions):
+    llm = FakeLlmClient([llm_error(LlmErrorKind.SERVER, 500)])
+
+    response = post(index, make_opinions(llm), make_request())
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "analysis unavailable"}
+
+
+def test_failed_search_still_uses_the_chunk_holding_the_quote(index, make_opinions, embedder):
+    embedder.fail = True
+    llm = good_llm()
+    conditions = make_request()["conditions"] + [
+        {
+            "conditionId": "3",
+            "field": "other",
+            "description": "인용문 없는 조건",
+            "sourceQuote": None,
+        }
+    ]
+    request = make_request(conditions=conditions)
+
+    response = post(index, make_opinions(llm), request)
+
+    assert response.status_code == 200, response.text
+    results = by_id(response)
+    assert results["58211"]["evidence"][0]["quote"] == "학자금 지원구간 4구간 이하 또는 차상위계층"
+    assert results["58212"]["evidence"]
+    # 인용문도 검색 결과도 없는 조건은 LLM을 부르지 않고 근거 없음으로 둔다.
+    assert (results["3"]["reason"], results["3"]["evidence"]) == (NO_EVIDENCE_REASON, [])
+    assert len(llm.calls) == 2
+    assert_backend_accepts(request, response)
+
+
+def test_failed_results_are_not_cached(index, make_opinions):
+    llm = FakeLlmClient(
+        by_marker={
+            INCOME: [INCOME_REPLY],
+            RECOMMEND: [llm_error(LlmErrorKind.TIMEOUT), RECOMMEND_REPLY],
+        }
+    )
+    opinions = make_opinions(llm)
+
+    first = post(index, opinions, make_request())
+    second = post(index, opinions, make_request())
+
+    assert by_id(first)["58212"]["evidence"] == []
+    assert by_id(second)["58212"]["reason"] == RECOMMEND_REASON
+    # 두 번째 요청은 실패했던 조건만 다시 부른다.
+    assert len(llm.calls) == 3
+
+
+# ---------- 시간 제한 ----------
+
+
+def test_response_does_not_wait_for_a_slow_condition(index, make_opinions):
+    release = threading.Event()
+
+    def hold_recommend(call: LlmCall) -> None:
+        if RECOMMEND in call.user:
+            assert release.wait(WAIT_SECONDS)
+
+    llm = good_llm(on_call=hold_recommend)
+    opinions = make_opinions(llm, budget_seconds=1.0)
+    request = make_request()
+    try:
+        started = time.monotonic()
+        response = post(index, opinions, request)
+        elapsed = time.monotonic() - started
+
+        assert response.status_code == 200, response.text
+        assert elapsed < 3.0
+        results = by_id(response)
+        assert results["58211"]["reason"] == INCOME_REASON
+        assert (results["58212"]["reason"], results["58212"]["evidence"]) == (
+            NO_EVIDENCE_REASON,
+            [],
+        )
+        assert_backend_accepts(request, response)
+    finally:
+        release.set()
+
+    # 늦게 끝난 호출의 결과는 캐시에 들어가 다음 요청이 바로 쓴다.
+    deadline = time.monotonic() + WAIT_SECONDS
+    while len(opinions._cache) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    again = post(index, opinions, request)
+
+    assert by_id(again)["58212"]["reason"] == RECOMMEND_REASON
+    assert len(llm.calls) == 2
+
+
+def test_all_conditions_running_out_of_time_is_503(index, make_opinions):
+    release = threading.Event()
+    llm = good_llm(on_call=lambda call: release.wait(WAIT_SECONDS))
+    try:
+        response = post(index, make_opinions(llm, budget_seconds=0.6), make_request())
+    finally:
+        release.set()
+
+    assert response.status_code == 503
+
+
+def test_llm_is_not_called_when_no_time_is_left(index, make_opinions):
+    llm = good_llm()
+
+    response = post(index, make_opinions(llm, budget_seconds=0.0), make_request())
+
+    assert response.status_code == 503
+    assert llm.calls == []
+
+
+def test_call_timeout_shrinks_to_the_time_left(index, make_opinions):
+    llm = good_llm()
+
+    post(index, make_opinions(llm, budget_seconds=2.0), make_request())
+
+    assert len(llm.calls) == 2
+    assert all(0 < call.timeout <= 2.0 for call in llm.calls)
+
+
+def test_no_more_than_the_limit_of_calls_run_at_once(index, make_opinions):
+    lock = threading.Lock()
+    running = 0
+    peak = 0
+
+    def track(call: LlmCall) -> None:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.05)
+        with lock:
+            running -= 1
+
+    llm = FakeLlmClient([reply(RECOMMEND_REASON, "학과장이 추천한 자")], on_call=track)
+    conditions = [
+        {
+            "conditionId": str(number),
+            "field": "other",
+            "description": f"{number}번 조건",
+            "sourceQuote": "학과장이 추천한 자",
+        }
+        for number in range(20)
+    ]
+    request = make_request(conditions=conditions)
+
+    response = post(index, make_opinions(llm), request)
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()["results"]) == 20
+    assert all(result["evidence"] for result in response.json()["results"])
+    assert 1 < peak <= opinions_module.MAX_CONCURRENT_CALLS
+    assert_backend_accepts(request, response)
+
+
+# ---------- 캐시 ----------
+
+
+def test_same_request_again_calls_neither_the_llm_nor_the_embedder(index, make_opinions, embedder):
+    llm = good_llm()
+    opinions = make_opinions(llm)
+
+    first = post(index, opinions, make_request())
+    second = post(index, opinions, make_request())
+
+    assert second.json() == first.json()
+    assert len(llm.calls) == 2
+    assert len(embedder.calls) == 1
+
+
+def test_another_student_with_the_same_profile_fields_reuses_the_result(index, make_opinions):
+    llm = good_llm()
+    opinions = make_opinions(llm)
+
+    post(index, opinions, make_request(studentProfile={"specialEligibility": "NONE"}))
+    other = post(index, opinions, make_request(studentProfile={"specialEligibility": "NEAR_POOR"}))
+
+    assert other.status_code == 200
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"studentProfile": {"incomeAssessment": {"status": "UNKNOWN"}}},
+        {
+            "conditions": [
+                {
+                    "conditionId": "58212",
+                    "field": "other",
+                    "description": RECOMMEND + " (수정)",
+                    "sourceQuote": "학과장이 추천한 자",
+                }
+            ]
+        },
+    ],
+)
+def test_changed_profile_fields_or_condition_text_is_asked_again(index, make_opinions, changed):
+    llm = FakeLlmClient([RECOMMEND_REPLY])
+    opinions = make_opinions(llm)
+    post(index, opinions, make_request())
+    calls = len(llm.calls)
+
+    post(index, opinions, make_request(**changed))
+
+    assert len(llm.calls) > calls
+
+
+def test_only_conditions_missing_from_the_cache_are_asked(index, make_opinions):
+    llm = good_llm()
+    opinions = make_opinions(llm)
+    conditions = make_request()["conditions"]
+    post(index, opinions, make_request(conditions=conditions[:1]))
+
+    response = post(index, opinions, make_request())
+
+    assert [RECOMMEND in call.user for call in llm.calls] == [False, True]
+    assert by_id(response)["58211"]["reason"] == INCOME_REASON
+
+
+def test_cache_drops_the_entry_unused_for_the_longest():
+    cache = OpinionCache(max_entries=2)
+    results = {
+        name: ConditionResult(
+            condition_id=name, status=ConditionStatus.NEEDS_REVIEW, reason="이유", evidence=[]
+        )
+        for name in "abc"
+    }
+    cache.put("a", results["a"])
+    cache.put("b", results["b"])
+    assert cache.get("a") is results["a"]  # a를 방금 썼다
+
+    cache.put("c", results["c"])
+
+    assert len(cache) == 2
+    assert cache.get("b") is None
+    assert cache.get("a") is results["a"]
+    assert cache.get("c") is results["c"]
+
+
+# ---------- 직접 부르기, 로그 ----------
+
+
+def test_opinions_hold_only_the_conditions_that_were_answered(index, make_opinions):
+    llm = FakeLlmClient(
+        by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [llm_error(LlmErrorKind.TIMEOUT)]}
+    )
+    request = ConditionAnalysisRequest.model_validate(make_request())
+
+    answered = make_opinions(llm)(request)
+
+    assert set(answered) == {"58211"}
+    assert answered["58211"].status is ConditionStatus.NEEDS_REVIEW
+
+
+def test_log_has_counts_but_no_texts(index, make_opinions, caplog):
+    caplog.set_level(logging.INFO)
+    llm = FakeLlmClient(
+        by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [llm_error(LlmErrorKind.TIMEOUT)]}
+    )
+    profile = {"specialEligibility": "NEAR_POOR_VALUE"}
+
+    post(index, make_opinions(llm), make_request(studentProfile=profile))
+
+    [record] = [record for record in caplog.records if record.name == OPINIONS_LOGGER]
+    message = record.getMessage()
+    assert "scholarshipId=1024 version=3 conditions=2 cached=0 llmCalls=2 answered=1" in message
+    assert "errors=timeout:1" in message
+    assert "model=fake-model prompt=v1" in message
+    for secret in (
+        INCOME,
+        RECOMMEND,
+        "학과장이 추천한 자",
+        INCOME_REASON,
+        "NEAR_POOR_VALUE",
+        BODY[:20],
+    ):
+        assert secret not in caplog.text
+
+
+# ---------- 서버 조립 ----------
+
+
+def test_default_app_answers_with_evidence_after_document_analysis(monkeypatch, tmp_path: Path):
+    llm = good_llm()
+    stopped = []
+    monkeypatch.setattr(config, "CHROMA_DIR", str(tmp_path / "chroma"))
+    monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
+    monkeypatch.setattr(config, "LLM_MODEL", "fake-model")
+    monkeypatch.setattr(setup, "OpenAiEmbedder", lambda model: FakeEmbedder(model=model))
+    monkeypatch.setattr(main, "build_llm_client", lambda provider, model, effort: llm)
+    # 서버용 분석기는 S3와 LLM을 쓴다. 본문만 읽는 분석기로 바꿔 연결만 본다.
+    monkeypatch.setattr(
+        main,
+        "build_default_analyzer",
+        lambda on_sources=None: SourceAnalyzer(
+            SourceLoader(lambda: FakeStore()), on_sources=on_sources
+        ),
+    )
+    real_shutdown = EvidenceOpinions.shutdown
+
+    def recording_shutdown(self):
+        stopped.append(True)
+        real_shutdown(self)
+
+    monkeypatch.setattr(EvidenceOpinions, "shutdown", recording_shutdown)
+    request = make_request()
+    document_request = {
+        "scholarshipId": "1024",
+        "scholarshipVersion": 3,
+        "sourceText": BODY,
+        "documents": [],
+    }
+
+    with TestClient(main.build_default_app()) as client:
+        before = client.post(URL, json=request)
+        accepted = client.post("/api/ai/document-analyses", json=document_request)
+        assert accepted.status_code == 202, accepted.text
+        assert client.app.state.analysis_jobs.wait(accepted.json()["analysisId"], WAIT_SECONDS)
+        deadline = time.monotonic() + WAIT_SECONDS
+        while client.post(URL, json=request).status_code == 404 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        after = client.post(URL, json=request)
+
+    assert before.status_code == 404
+    assert after.status_code == 200, after.text
+    assert by_id(after)["58212"]["evidence"][0]["quote"] == "학과장이 추천한 자"
+    assert backend_rejection(request, after.json(), body=normalize_whitespace(BODY)) is None
+    assert stopped == [True]

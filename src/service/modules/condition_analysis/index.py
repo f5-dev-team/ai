@@ -130,15 +130,21 @@ class ChromaIndex:
         )
 
     def search(
-        self, scholarship_id: str, scholarship_version: int, queries: Sequence[str], limit: int
+        self,
+        scholarship_id: str,
+        scholarship_version: int,
+        queries: Sequence[str],
+        limit: int,
+        timeout: float | None = None,
     ) -> list[list[Chunk]]:
         """질의마다 뜻이 가까운 chunk를 가까운 순서로. 그 공고·버전 안에서만 찾는다.
 
+        질의 전체를 임베딩 호출 한 번으로 보낸다. timeout은 그 호출의 제한 시간이다.
         임베딩이 실패하면 EmbeddingError.
         """
         if not queries:
             return []
-        vectors = self._embedder.embed(list(queries))
+        vectors = self._embedder.embed(list(queries), timeout)
         with self._lock:
             found = self._get_collection().query(
                 query_embeddings=vectors,
