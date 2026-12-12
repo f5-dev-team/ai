@@ -35,6 +35,8 @@ class AnalysisOutput:
 
 AnalyzeFn = Callable[[DocumentAnalysisRequest], AnalysisOutput]
 ExtractFn = Callable[[AnalysisInput], AnalysisOutput]
+# 읽은 출처를 넘겨받는 함수(색인 적재). 맡기기만 하고 바로 돌아와야 한다.
+SourcesFn = Callable[[AnalysisInput], object]
 
 
 class NoUsableSourceError(Exception):
@@ -54,9 +56,15 @@ def extract_nothing(analysis_input: AnalysisInput) -> AnalysisOutput:
 class SourceAnalyzer:
     """요청 → 출처별 텍스트 → 조건 추출. 계약 검증과 100초 마감은 jobs.py가 맡는다."""
 
-    def __init__(self, loader: SourceLoader, extract: ExtractFn = extract_nothing) -> None:
+    def __init__(
+        self,
+        loader: SourceLoader,
+        extract: ExtractFn = extract_nothing,
+        on_sources: SourcesFn | None = None,
+    ) -> None:
         self._loader = loader
         self._extract = extract
+        self._on_sources = on_sources
 
     def __call__(self, request: DocumentAnalysisRequest) -> AnalysisOutput:
         analysis_input = self._loader.load(request)
@@ -66,15 +74,34 @@ class SourceAnalyzer:
             raise NoUsableSourceError(
                 f"읽을 수 있는 출처가 없습니다 skipped={len(analysis_input.skipped)}"
             )
+        self._hand_over_sources(analysis_input)
         output = self._extract(analysis_input)
         if analysis_input.skipped and output.requirements_complete:
             # 읽지 못한 첨부가 있으면 조건이 빠졌을 수 있다.
             return replace(output, requirements_complete=False)
         return output
 
+    def _hand_over_sources(self, analysis_input: AnalysisInput) -> None:
+        """읽은 출처를 색인 적재에 넘긴다. 여기서 무슨 일이 나도 조건 추출은 그대로 진행한다."""
+        if self._on_sources is None:
+            return
+        try:
+            self._on_sources(analysis_input)
+        except Exception as exc:
+            # 오류 메시지에는 공고 본문이 섞일 수 있어 종류만 남긴다.
+            logger.warning(
+                "출처를 색인 적재에 넘기지 못함 scholarshipId=%s version=%s errorType=%s",
+                analysis_input.scholarship_id,
+                analysis_input.scholarship_version,
+                type(exc).__name__,
+            )
 
-def build_default_analyzer() -> SourceAnalyzer:
-    """서버용 분석기. S3 저장소와 LLM SDK는 처음 쓸 때 만든다."""
+
+def build_default_analyzer(on_sources: SourcesFn | None = None) -> SourceAnalyzer:
+    """서버용 분석기. S3 저장소와 LLM SDK는 처음 쓸 때 만든다.
+
+    on_sources를 주면 출처를 읽을 때마다 그 함수에 넘긴다(색인 적재).
+    """
     # extractor가 이 모듈의 AnalysisOutput을 import하므로 여기서 import한다(순환 import 방지).
     from src.service.modules.document_analysis.extractor import ConditionExtractor
 
@@ -92,4 +119,4 @@ def build_default_analyzer() -> SourceAnalyzer:
             "LLM_PROVIDER 값을 알 수 없습니다(openai 또는 mock). 모든 분석이 FAILED로 끝납니다"
         )
     extract = ConditionExtractor(llm, always_incomplete=is_mock)
-    return SourceAnalyzer(SourceLoader(store_factory=DocumentRepository), extract)
+    return SourceAnalyzer(SourceLoader(store_factory=DocumentRepository), extract, on_sources)
