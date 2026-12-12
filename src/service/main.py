@@ -70,10 +70,14 @@ def build_default_app() -> FastAPI:
     if index is None:
         return create_app(analyze=build_default_analyzer())
     indexer = SourceIndexer(index)
-    # 조건 의견은 조건 추출과 같은 LLM 설정을 쓴다. SDK는 처음 부를 때 만든다.
+    # 조건 의견용 모델은 따로 정할 수 있다(없으면 조건 추출과 같다). SDK는 처음 부를 때 만든다.
     opinions = EvidenceOpinions(
         index,
-        build_llm_client(config.LLM_PROVIDER, config.LLM_MODEL, config.LLM_REASONING_EFFORT),
+        build_llm_client(
+            config.LLM_PROVIDER,
+            config.CONDITION_LLM_MODEL,
+            config.CONDITION_LLM_REASONING_EFFORT,
+        ),
     )
     return create_app(
         analyze=build_default_analyzer(on_sources=indexer.submit),

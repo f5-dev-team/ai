@@ -14,6 +14,9 @@ S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME")
 LLM_PROVIDER = os.getenv("LLM_PROVIDER")
 LLM_MODEL = os.getenv("LLM_MODEL") or "gpt-5.4-mini"
 LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT") or "none"
+# 조건 의견(condition-analyses)용 LLM. 비어 있으면 조건 추출과 같은 값을 쓴다.
+CONDITION_LLM_MODEL = os.getenv("CONDITION_LLM_MODEL") or LLM_MODEL
+CONDITION_LLM_REASONING_EFFORT = os.getenv("CONDITION_LLM_REASONING_EFFORT") or LLM_REASONING_EFFORT
 
 # 공고 원문 색인(Chroma)을 저장할 폴더. 비어 있으면 색인을 만들지 않고,
 # condition-analyses는 모든 요청에 404를 준다. 서버에서는 레포 폴더 밖의 경로를 쓴다.

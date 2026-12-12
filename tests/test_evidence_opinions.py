@@ -1,13 +1,15 @@
 """조건 의견 만들기: 색인 → 조각 → LLM(가짜) → 대조 → 응답.
 
 실제 Chroma를 임시 폴더에 열고, 임베딩과 LLM은 가짜를 쓴다(네트워크 없음).
-응답이 Backend 검사를 통과하는지, 시간 제한·캐시·동시 호출이 정한 대로 도는지 확인한다.
+응답이 Backend 검사를 통과하는지, 의견(MET·NOT_MET)이 안전장치를 거치는지, 시간 제한·캐시·
+동시 호출이 정한 대로 도는지 확인한다.
 """
 
 import json
 import logging
 import threading
 import time
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,12 @@ from src.service.main import create_app
 from src.service.modules.condition_analysis import opinions as opinions_module
 from src.service.modules.condition_analysis import setup
 from src.service.modules.condition_analysis.chunker import split_sources
-from src.service.modules.condition_analysis.evidence import SCHEMA_NAME, load_prompt
+from src.service.modules.condition_analysis.evidence import (
+    CODE_ONLY_REASON,
+    NO_STUDENT_VALUE_REASON,
+    SCHEMA_NAME,
+    load_prompt,
+)
 from src.service.modules.condition_analysis.index import ChromaIndex
 from src.service.modules.condition_analysis.opinions import EvidenceOpinions, OpinionCache
 from src.service.modules.condition_analysis.schemas import (
@@ -51,21 +58,36 @@ DOCUMENT_IDS = frozenset({"731"})
 # make_request()의 두 조건을 가리키는 표지(조건 설명). 사용자 메시지에서 그 조건에만 나온다.
 INCOME = "학자금 지원구간 4구간 이하이거나 차상위계층"
 RECOMMEND = "학과장의 추천을 받은 사람"
-INCOME_REASON = (
-    "학자금 지원구간 4구간 이하이거나 차상위계층인 학생이 대상입니다. 지원구간을 확인해 주세요."
+INCOME_REASON = "판단하려면 학자금 지원구간 산정 결과나 차상위계층 여부를 확인해야 해요."
+RECOMMEND_REASON = "판단하려면 학과장 추천을 받았는지 확인해야 해요."
+MET_REASON = "입력한 학자금 지원구간이 3구간이라 공고의 4구간 이하 기준에 맞는 것으로 보여요."
+NOT_MET_REASON = (
+    "입력한 학자금 지원구간이 7구간이라 공고의 4구간 이하 기준에 맞지 않을 가능성이 높아요."
 )
-RECOMMEND_REASON = "학과장의 추천을 받은 학생이 대상입니다. 추천을 받았는지 직접 확인해 주세요."
-
-
-def reply(reason: str, *quotes: str) -> str:
-    return json.dumps({"reason": reason, "quotes": list(quotes)}, ensure_ascii=False)
-
-
-INCOME_REPLY = reply(
-    INCOME_REASON,
+TODAY = date(2026, 12, 12)
+BRACKET_3 = {
+    "incomeAssessment": {
+        "status": "CALCULATED",
+        "year": 2026,
+        "semester": 1,
+        "scale": "TEN_BRACKETS",
+        "bracket": "3",
+    }
+}
+INCOME_QUOTES = (
     "학자금 지원구간 4구간 이하 또는 차상위계층",
     "지원구간은 2026년 1학기 한국장학재단 산정 결과를 기준으로 한다.",
 )
+
+
+def reply(reason: str, *quotes: str, status: str = "NEEDS_REVIEW") -> str:
+    return json.dumps(
+        {"status": status, "reason": reason, "quotes": list(quotes)}, ensure_ascii=False
+    )
+
+
+INCOME_REPLY = reply(INCOME_REASON, *INCOME_QUOTES)
+INCOME_MET_REPLY = reply(MET_REASON, *INCOME_QUOTES, status="MET")
 RECOMMEND_REPLY = reply(RECOMMEND_REASON, "학과장이 추천한 자", "※ 추천서는 학과 사무실에서 발급")
 
 
@@ -96,6 +118,7 @@ def make_opinions(index: ChromaIndex):
     made: list[EvidenceOpinions] = []
 
     def _make(llm, **kwargs) -> EvidenceOpinions:
+        kwargs.setdefault("today", lambda: TODAY)
         made.append(EvidenceOpinions(index, llm, **kwargs))
         return made[-1]
 
@@ -188,35 +211,148 @@ def test_llm_gets_the_prompt_the_schema_and_one_call_per_condition(index, make_o
     assert 0 < embedder.timeouts[0] <= opinions_module.SEARCH_TIMEOUT_SECONDS
 
 
-def test_status_is_always_needs_review(index, make_opinions):
-    # LLM이 판정을 섞어 보내도 쓰지 않는다.
-    answer = json.dumps(
-        {"reason": RECOMMEND_REASON, "quotes": ["학과장이 추천한 자"], "status": "MET"},
-        ensure_ascii=False,
+def test_llm_opinion_reaches_the_response_when_the_student_value_is_there(index, make_opinions):
+    llm = FakeLlmClient(by_marker={INCOME: [INCOME_MET_REPLY], RECOMMEND: [RECOMMEND_REPLY]})
+    request = make_request(studentProfile=BRACKET_3)
+
+    response = post(index, make_opinions(llm), request)
+
+    assert response.status_code == 200, response.text
+    results = by_id(response)
+    assert (results["58211"]["status"], results["58211"]["reason"]) == ("MET", MET_REASON)
+    assert len(results["58211"]["evidence"]) == 2
+    # 학생 정보에 없는 사실(추천)이 필요한 조건은 LLM이 확인 필요로 낸다.
+    assert (results["58212"]["status"], results["58212"]["reason"]) == (
+        "NEEDS_REVIEW",
+        RECOMMEND_REASON,
     )
-    llm = FakeLlmClient(by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [answer]})
-
-    response = post(index, make_opinions(llm), make_request())
-
-    assert {result["status"] for result in response.json()["results"]} == {"NEEDS_REVIEW"}
+    assert_backend_accepts(request, response)
 
 
-def test_student_values_are_never_sent_to_the_llm(index, make_opinions):
+def test_not_met_opinion_reaches_the_response(index, make_opinions):
+    not_met = reply(NOT_MET_REASON, INCOME_QUOTES[0], status="NOT_MET")
+    llm = FakeLlmClient(by_marker={INCOME: [not_met], RECOMMEND: [RECOMMEND_REPLY]})
+    request = make_request(studentProfile=BRACKET_3)
+
+    response = post(index, make_opinions(llm), request)
+
+    assert (by_id(response)["58211"]["status"], by_id(response)["58211"]["reason"]) == (
+        "NOT_MET",
+        NOT_MET_REASON,
+    )
+    assert_backend_accepts(request, response)
+
+
+def test_student_values_go_to_the_llm_as_backend_sent_them(index, make_opinions):
     llm = good_llm()
-    profile = {
-        "incomeAssessment": {"status": "CALCULATED", "bracket": "BRACKET_7_VALUE"},
-        "specialEligibility": "NEAR_POOR_VALUE",
-    }
+    profile = {**BRACKET_3, "specialEligibility": "NEAR_POOR"}
 
     response = post(index, make_opinions(llm), make_request(studentProfile=profile))
 
     assert response.status_code == 200
     for call in llm.calls:
-        assert "BRACKET_7_VALUE" not in call.user
-        assert "NEAR_POOR_VALUE" not in call.user
-        assert "CALCULATED" not in call.user
-        # 항목의 이름만 간다.
-        assert "incomeAssessment, specialEligibility" in call.user
+        assert (
+            '{"incomeAssessment": {"bracket": "3", "scale": "TEN_BRACKETS", "semester": 1, '
+            '"status": "CALCULATED", "year": 2026}, "specialEligibility": "NEAR_POOR"}'
+        ) in call.user
+        assert "오늘 날짜: 2026-12-12" in call.user
+        assert "## 판단 제한" not in call.user
+
+
+# ---------- 의견의 안전장치 ----------
+
+
+def test_opinion_without_verified_evidence_is_needs_review(index, make_opinions):
+    made_up = reply(MET_REASON, "학자금 지원구간 4구간 이내인 자", status="MET")
+    llm = FakeLlmClient(by_marker={INCOME: [made_up], RECOMMEND: [RECOMMEND_REPLY]})
+    request = make_request(studentProfile=BRACKET_3)
+
+    response = post(index, make_opinions(llm), request)
+
+    assert by_id(response)["58211"] == {
+        "conditionId": "58211",
+        "status": "NEEDS_REVIEW",
+        "reason": NO_EVIDENCE_REASON,
+        "evidence": [],
+    }
+    assert_backend_accepts(request, response)
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        {},
+        {"incomeAssessment": None, "specialEligibility": None},
+        {
+            "incomeAssessment": {"status": "NOT_CALCULATED", "bracket": None},
+            "specialEligibility": "UNKNOWN",
+        },
+    ],
+)
+def test_opinion_without_a_student_value_is_needs_review(index, make_opinions, profile):
+    llm = FakeLlmClient(by_marker={INCOME: [INCOME_MET_REPLY], RECOMMEND: [RECOMMEND_REPLY]})
+    request = make_request(studentProfile=profile)
+
+    response = post(index, make_opinions(llm), request)
+
+    result = by_id(response)["58211"]
+    assert (result["status"], result["reason"]) == ("NEEDS_REVIEW", NO_STUDENT_VALUE_REASON)
+    # 근거는 그대로 보여 준다.
+    assert [item["quote"] for item in result["evidence"]] == list(INCOME_QUOTES)
+    # LLM에도 판단하지 말라고 알렸다.
+    assert all(
+        "## 판단 제한\n이 조건을 판단할 학생 정보가 없다." in call.user for call in llm.calls
+    )
+    assert_backend_accepts(request, response)
+
+
+@pytest.mark.parametrize(
+    ("field", "profile"),
+    [
+        ("department", {"departmentCode": "CS-01"}),
+        ("residenceAddress", {"residence": {"status": "REGISTERED", "sidoCode": "41"}}),
+    ],
+)
+def test_code_only_fields_are_never_judged(index, make_opinions, field, profile):
+    llm = FakeLlmClient([reply(MET_REASON, "학과장이 추천한 자", status="MET")])
+    conditions = [
+        {
+            "conditionId": "9",
+            "field": field,
+            "description": "대상 학과 또는 지역",
+            "sourceQuote": "학과장이 추천한 자",
+        }
+    ]
+    request = make_request(studentProfile=profile, conditions=conditions)
+
+    response = post(index, make_opinions(llm), request)
+
+    result = by_id(response)["9"]
+    assert (result["status"], result["reason"]) == ("NEEDS_REVIEW", CODE_ONLY_REASON)
+    assert result["evidence"]
+    assert "## 판단 제한\n이 조건은 MET이나 NOT_MET으로 판단하지 않는다." in llm.calls[0].user
+    assert_backend_accepts(request, response)
+
+
+def test_guidance_from_the_llm_is_kept_for_code_only_fields(index, make_opinions):
+    guidance = "판단하려면 공고의 대상 학과에 본인 학과가 있는지 확인해야 해요."
+    llm = FakeLlmClient([reply(guidance, "학과장이 추천한 자")])
+    conditions = [
+        {
+            "conditionId": "9",
+            "field": "department",
+            "description": "대상 학과",
+            "sourceQuote": "학과장이 추천한 자",
+        }
+    ]
+    request = make_request(studentProfile={"departmentCode": "CS-01"}, conditions=conditions)
+
+    response = post(index, make_opinions(llm), request)
+
+    assert (by_id(response)["9"]["status"], by_id(response)["9"]["reason"]) == (
+        "NEEDS_REVIEW",
+        guidance,
+    )
 
 
 # ---------- 근거 대조 ----------
@@ -300,7 +436,9 @@ def test_quote_across_a_chunk_boundary_is_given_with_its_neighbour(tmp_path, mak
         llm_error(LlmErrorKind.RATE_LIMIT, 429),
         RuntimeError("예상하지 못한 오류"),
         "JSON이 아닌 출력",
-        '{"reason": "", "quotes": ["학과장이 추천한 자"]}',
+        '{"status": "NEEDS_REVIEW", "reason": "", "quotes": ["학과장이 추천한 자"]}',
+        '{"status": "충족", "reason": "이유예요.", "quotes": ["학과장이 추천한 자"]}',
+        '{"reason": "이유예요.", "quotes": ["학과장이 추천한 자"]}',
     ],
 )
 def test_one_failed_condition_does_not_lose_the_others(index, make_opinions, outcome):
@@ -489,7 +627,7 @@ def test_same_request_again_calls_neither_the_llm_nor_the_embedder(index, make_o
     assert len(embedder.calls) == 1
 
 
-def test_another_student_with_the_same_profile_fields_reuses_the_result(index, make_opinions):
+def test_another_student_with_other_values_is_asked_again(index, make_opinions):
     llm = good_llm()
     opinions = make_opinions(llm)
 
@@ -497,13 +635,59 @@ def test_another_student_with_the_same_profile_fields_reuses_the_result(index, m
     other = post(index, opinions, make_request(studentProfile={"specialEligibility": "NEAR_POOR"}))
 
     assert other.status_code == 200
+    # 학생 값이 다르면 의견도 다를 수 있다. 캐시를 쓰지 않는다.
+    assert len(llm.calls) == 4
+
+
+def test_same_values_in_another_key_order_reuse_the_result(index, make_opinions):
+    llm = good_llm()
+    opinions = make_opinions(llm)
+    income = BRACKET_3["incomeAssessment"]
+
+    post(index, opinions, make_request(studentProfile={"grade": 3, "incomeAssessment": income}))
+    post(
+        index,
+        opinions,
+        make_request(
+            studentProfile={"incomeAssessment": dict(reversed(income.items())), "grade": 3}
+        ),
+    )
+
+    assert len(llm.calls) == 2
+
+
+def test_result_is_asked_again_on_another_day(index, make_opinions):
+    llm = good_llm()
+    days = [date(2026, 12, 12), date(2026, 12, 13)]
+    opinions = make_opinions(llm, today=lambda: days[0])
+
+    post(index, opinions, make_request())
+    days.pop(0)
+    post(index, opinions, make_request())
+
+    # 나이처럼 날짜에 달린 의견이 있어 날짜가 바뀌면 다시 묻는다.
+    assert len(llm.calls) == 4
+    assert "오늘 날짜: 2026-12-13" in llm.calls[-1].user
+
+
+def test_downgraded_and_no_evidence_answers_are_cached_too(index, make_opinions):
+    # LLM이 정상으로 답한 결과다. 코드가 내렸거나 근거가 없어도 같은 입력이면 다시 묻지 않는다.
+    made_up = reply(RECOMMEND_REASON, "공고에 없는 구절")
+    llm = FakeLlmClient(by_marker={INCOME: [INCOME_MET_REPLY], RECOMMEND: [made_up]})
+    opinions = make_opinions(llm)
+
+    first = post(index, opinions, make_request(studentProfile={}))
+    second = post(index, opinions, make_request(studentProfile={}))
+
+    assert by_id(first)["58211"]["reason"] == NO_STUDENT_VALUE_REASON
+    assert by_id(first)["58212"]["reason"] == NO_EVIDENCE_REASON
+    assert second.json() == first.json()
     assert len(llm.calls) == 2
 
 
 @pytest.mark.parametrize(
     "changed",
     [
-        {"studentProfile": {"incomeAssessment": {"status": "UNKNOWN"}}},
         {
             "conditions": [
                 {
@@ -514,9 +698,10 @@ def test_another_student_with_the_same_profile_fields_reuses_the_result(index, m
                 }
             ]
         },
+        {"scholarshipVersion": 3, "studentProfile": {"grade": 2}},
     ],
 )
-def test_changed_profile_fields_or_condition_text_is_asked_again(index, make_opinions, changed):
+def test_changed_condition_text_or_profile_is_asked_again(index, make_opinions, changed):
     llm = FakeLlmClient([RECOMMEND_REPLY])
     opinions = make_opinions(llm)
     post(index, opinions, make_request())
@@ -574,12 +759,18 @@ def test_opinions_hold_only_the_conditions_that_were_answered(index, make_opinio
     assert answered["58211"].status is ConditionStatus.NEEDS_REVIEW
 
 
-def test_log_has_counts_but_no_texts(index, make_opinions, caplog):
+def test_log_has_counts_but_no_texts_or_student_values(index, make_opinions, caplog):
     caplog.set_level(logging.INFO)
-    llm = FakeLlmClient(
-        by_marker={INCOME: [INCOME_REPLY], RECOMMEND: [llm_error(LlmErrorKind.TIMEOUT)]}
+    hallucinated = reply(
+        MET_REASON, *INCOME_QUOTES, "학자금 지원구간 4구간 이내인 자", status="MET"
     )
-    profile = {"specialEligibility": "NEAR_POOR_VALUE"}
+    llm = FakeLlmClient(
+        by_marker={INCOME: [hallucinated], RECOMMEND: [llm_error(LlmErrorKind.TIMEOUT)]}
+    )
+    profile = {
+        "incomeAssessment": {**BRACKET_3["incomeAssessment"], "bracket": "9"},
+        "specialEligibility": "NEAR_POOR",
+    }
 
     post(index, make_opinions(llm), make_request(studentProfile=profile))
 
@@ -587,15 +778,21 @@ def test_log_has_counts_but_no_texts(index, make_opinions, caplog):
     message = record.getMessage()
     assert "scholarshipId=1024 version=3 conditions=2 cached=0 llmCalls=2 answered=1" in message
     assert "errors=timeout:1" in message
-    assert "model=fake-model prompt=v1" in message
-    for secret in (
+    assert "met=1 notMet=0 needsReview=0 downgraded=0" in message
+    assert "droppedQuotes=not_in_passages:1" in message
+    assert "model=fake-model prompt=v2" in message
+    secrets = (
         INCOME,
         RECOMMEND,
         "학과장이 추천한 자",
-        INCOME_REASON,
-        "NEAR_POOR_VALUE",
+        MET_REASON,
+        "NEAR_POOR",
+        "CALCULATED",
+        '"bracket"',
+        "incomeAssessment",
         BODY[:20],
-    ):
+    )
+    for secret in secrets:
         assert secret not in caplog.text
 
 
@@ -607,9 +804,17 @@ def test_default_app_answers_with_evidence_after_document_analysis(monkeypatch, 
     stopped = []
     monkeypatch.setattr(config, "CHROMA_DIR", str(tmp_path / "chroma"))
     monkeypatch.setattr(config, "LLM_PROVIDER", "openai")
-    monkeypatch.setattr(config, "LLM_MODEL", "fake-model")
+    monkeypatch.setattr(config, "LLM_MODEL", "extraction-model")
+    monkeypatch.setattr(config, "CONDITION_LLM_MODEL", "opinion-model")
+    monkeypatch.setattr(config, "CONDITION_LLM_REASONING_EFFORT", "low")
+    built = []
     monkeypatch.setattr(setup, "OpenAiEmbedder", lambda model: FakeEmbedder(model=model))
-    monkeypatch.setattr(main, "build_llm_client", lambda provider, model, effort: llm)
+
+    def fake_llm_client(provider, model, effort):
+        built.append((provider, model, effort))
+        return llm
+
+    monkeypatch.setattr(main, "build_llm_client", fake_llm_client)
     # 서버용 분석기는 S3와 LLM을 쓴다. 본문만 읽는 분석기로 바꿔 연결만 본다.
     monkeypatch.setattr(
         main,
@@ -648,3 +853,5 @@ def test_default_app_answers_with_evidence_after_document_analysis(monkeypatch, 
     assert by_id(after)["58212"]["evidence"][0]["quote"] == "학과장이 추천한 자"
     assert backend_rejection(request, after.json(), body=normalize_whitespace(BODY)) is None
     assert stopped == [True]
+    # 조건 의견은 따로 정한 모델 설정을 쓴다.
+    assert built == [("openai", "opinion-model", "low")]

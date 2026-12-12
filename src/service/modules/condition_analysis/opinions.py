@@ -2,12 +2,15 @@
 
 요청 → 캐시 확인 → 조각 고르기(임베딩 호출 1번) → 조건마다 LLM 호출(동시에 여러 개) → 대조
 
+LLM에는 조건, 요청의 학생 정보(Backend가 고른 항목), 원문 조각을 준다. LLM은 의견(MET·NOT_MET·
+NEEDS_REVIEW)과 이유, 근거 구절을 낸다. Backend는 그 의견으로 최종 판정을 바꾸지 않는다.
+
 - 시간: 요청 하나는 REQUEST_BUDGET_SECONDS 안에 끝낸다. Backend는 학생 분석 작업 하나 전체에
   30초를 쓰고, 그 안에서 공고마다 이 API를 차례로 부른다. 한 공고가 오래 걸리면 뒤의 공고가
   의견 없이 넘어간다. 시간 안에 끝나지 않은 조건은 의견 없이 돌려준다(분석기가 "근거 없음"으로
   채운다).
-- 캐시: 판정이 꺼져 있는 동안 결과는 공고·조건·학생 정보 항목의 이름에만 달려 있다. 학생 정보의
-  값은 LLM에 보내지 않는다. 그래서 같은 공고를 보는 다른 학생의 요청에 같은 결과를 다시 쓴다.
+- 캐시: 열쇠는 공고·조건·LLM에 준 학생 정보·날짜다. 같은 학생이 같은 공고를 다시 분석할 때
+  쓴다. LLM이 정상으로 답한 결과만 넣는다. 오류, 시간 초과, 쓸 수 없는 출력은 넣지 않는다.
   서버 메모리에만 두고, 서버를 다시 켜면 비워진다.
 - 재시도하지 않는다. 시간 예산이 짧다.
 
@@ -18,9 +21,11 @@ import logging
 import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
 
 from src.service.modules.condition_analysis.evidence import (
     PROMPT_VERSION,
@@ -31,6 +36,7 @@ from src.service.modules.condition_analysis.evidence import (
     load_prompt,
     read_answer,
 )
+from src.service.modules.condition_analysis.profile import canonical_profile
 from src.service.modules.condition_analysis.retrieval import (
     ChunkSource,
     Passage,
@@ -40,6 +46,7 @@ from src.service.modules.condition_analysis.schemas import (
     ConditionAnalysisRequest,
     ConditionInput,
     ConditionResult,
+    ConditionStatus,
 )
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
 
@@ -57,6 +64,12 @@ MIN_CALL_SECONDS = 0.5
 MAX_CONCURRENT_CALLS = 8
 # 캐시에 두는 결과의 최대 수. 넘으면 오래 안 쓴 것부터 버린다.
 CACHE_ENTRIES = 5000
+
+_KOREA = timezone(timedelta(hours=9))
+
+
+def today_in_korea() -> date:
+    return datetime.now(_KOREA).date()
 
 
 class OpinionCache:
@@ -95,10 +108,14 @@ class _Outcome:
     called: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
+    # 버린 구절의 수(이유별)
+    dropped: Counter[str] = field(default_factory=Counter)
+    # LLM은 MET·NOT_MET을 냈지만 코드가 확인 필요로 내렸는지
+    downgraded: bool = False
 
 
 class EvidenceOpinions:
-    """ConditionAnalyzer에 넣는 요청 단위 의견 함수. 판정은 하지 않는다."""
+    """ConditionAnalyzer에 넣는 요청 단위 의견 함수."""
 
     def __init__(
         self,
@@ -108,10 +125,12 @@ class EvidenceOpinions:
         clock: Callable[[], float] = time.monotonic,
         budget_seconds: float = REQUEST_BUDGET_SECONDS,
         cache: OpinionCache | None = None,
+        today: Callable[[], date] = today_in_korea,
     ) -> None:
         self._source = source
         self._llm = llm
         self._clock = clock
+        self._today = today
         self._budget_seconds = budget_seconds
         self._cache = cache if cache is not None else OpinionCache()
         self._executor = ThreadPoolExecutor(
@@ -122,13 +141,15 @@ class EvidenceOpinions:
         """조건 id → 결과. 의견을 내지 못한 조건은 들어 있지 않다."""
         started = self._clock()
         deadline = started + self._budget_seconds
-        # 학생 정보는 항목의 이름만 쓴다. 값은 LLM에 보내지 않고 캐시 열쇠에도 넣지 않는다.
-        profile_keys = tuple(sorted(request.student_profile))
+        profile = request.student_profile
+        today = self._today().isoformat()
+        # LLM에 주는 학생 정보와 날짜가 캐시 열쇠에 들어간다. 값이 다르면 의견도 다를 수 있다.
+        asked = (canonical_profile(profile), today)
 
         results: dict[str, ConditionResult] = {}
         waiting: list[tuple[ConditionInput, Hashable]] = []
         for condition in request.conditions:
-            key = _cache_key(request, condition, profile_keys)
+            key = _cache_key(request, condition, asked)
             cached = self._cache.get(key)
             if cached is not None:
                 results[condition.condition_id] = cached
@@ -153,7 +174,7 @@ class EvidenceOpinions:
                     outcomes.append(_Outcome(None, "no_passage"))
                     continue
                 future = self._executor.submit(
-                    self._write, condition, key, profile_keys, found, deadline
+                    self._write, condition, key, profile, today, found, deadline
                 )
                 futures[future] = condition
             done, not_done = wait(futures, timeout=max(deadline - self._clock(), 0.0))
@@ -168,10 +189,14 @@ class EvidenceOpinions:
                     results[futures[future].condition_id] = outcome.result
 
         errors = Counter(outcome.error for outcome in outcomes if outcome.error)
+        dropped: Counter[str] = Counter()
+        for outcome in outcomes:
+            dropped.update(outcome.dropped)
+        statuses = Counter(result.status for result in results.values())
         logger.info(
             "조건 의견 scholarshipId=%s version=%s conditions=%d cached=%d llmCalls=%d "
-            "answered=%d unfinished=%d errors=%s inputTokens=%d outputTokens=%d seconds=%.3f "
-            "model=%s prompt=%s",
+            "answered=%d unfinished=%d errors=%s met=%d notMet=%d needsReview=%d downgraded=%d "
+            "droppedQuotes=%s inputTokens=%d outputTokens=%d seconds=%.3f model=%s prompt=%s",
             request.scholarship_id,
             request.scholarship_version,
             len(request.conditions),
@@ -179,7 +204,12 @@ class EvidenceOpinions:
             sum(1 for outcome in outcomes if outcome.called),
             len(results) - cached_count,
             unfinished,
-            ",".join(f"{code}:{count}" for code, count in sorted(errors.items())) or "-",
+            _counts(errors),
+            statuses[ConditionStatus.MET],
+            statuses[ConditionStatus.NOT_MET],
+            statuses[ConditionStatus.NEEDS_REVIEW],
+            sum(1 for outcome in outcomes if outcome.downgraded),
+            _counts(dropped),
             sum(outcome.input_tokens for outcome in outcomes),
             sum(outcome.output_tokens for outcome in outcomes),
             self._clock() - started,
@@ -192,7 +222,8 @@ class EvidenceOpinions:
         self,
         condition: ConditionInput,
         key: Hashable,
-        profile_keys: Sequence[str],
+        profile: Mapping[str, Any],
+        today: str,
         passages: Sequence[Passage],
         deadline: float,
     ) -> _Outcome:
@@ -203,7 +234,7 @@ class EvidenceOpinions:
         try:
             response = self._llm.complete(
                 system=load_prompt(),
-                user=build_user_message(condition, profile_keys, passages),
+                user=build_user_message(condition, profile, passages, today),
                 schema_name=SCHEMA_NAME,
                 json_schema=answer_schema(),
                 timeout=min(CALL_TIMEOUT_SECONDS, remaining),
@@ -214,22 +245,34 @@ class EvidenceOpinions:
             return _Outcome(None, type(exc).__name__, called=True)
         tokens = {"input_tokens": response.input_tokens, "output_tokens": response.output_tokens}
         try:
-            result = read_answer(response.text, condition.condition_id, passages)
+            answer = read_answer(response.text, condition, profile, passages)
         except AnswerError as exc:
             return _Outcome(None, exc.code, called=True, **tokens)
         except Exception as exc:
             return _Outcome(None, type(exc).__name__, called=True, **tokens)
-        # 요청의 시간이 지난 뒤에 끝난 호출도 여기서 캐시에 넣는다. 다음 요청이 바로 쓴다.
-        self._cache.put(key, result)
-        return _Outcome(result, called=True, **tokens)
+        # LLM이 정상으로 답한 결과만 캐시에 넣는다. 요청의 시간이 지난 뒤에 끝난 호출도 여기서
+        # 넣어, 같은 요청이 다시 오면 바로 쓴다.
+        self._cache.put(key, answer.result)
+        return _Outcome(
+            answer.result,
+            called=True,
+            dropped=answer.dropped,
+            downgraded=answer.downgraded,
+            **tokens,
+        )
 
     def shutdown(self) -> None:
         """대기 중인 호출은 취소하고, 실행 중인 호출은 기다리지 않는다."""
         self._executor.shutdown(wait=False, cancel_futures=True)
 
 
+def _counts(counter: Counter[str]) -> str:
+    """로그에 적는 "종류:수" 목록. 없으면 "-"."""
+    return ",".join(f"{code}:{count}" for code, count in sorted(counter.items())) or "-"
+
+
 def _cache_key(
-    request: ConditionAnalysisRequest, condition: ConditionInput, profile_keys: Sequence[str]
+    request: ConditionAnalysisRequest, condition: ConditionInput, asked: Sequence[str]
 ) -> Hashable:
     return (
         request.scholarship_id,
@@ -238,5 +281,5 @@ def _cache_key(
         condition.field,
         condition.description,
         condition.source_quote,
-        tuple(profile_keys),
+        tuple(asked),
     )

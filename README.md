@@ -91,6 +91,10 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 | `LLM_PROVIDER` | `openai` 또는 `mock`. 없으면 `openai`. 키가 없거나 모르는 값이면 분석이 `FAILED`로 끝납니다 |
 | `LLM_MODEL` | 기본 `gpt-5.4-mini` |
 | `LLM_REASONING_EFFORT` | 기본 `none` |
+| `CONDITION_LLM_MODEL` | 조건 의견(`condition-analyses`)용 모델. 없으면 `LLM_MODEL`을 씁니다 |
+| `CONDITION_LLM_REASONING_EFFORT` | 조건 의견용 추론 강도. 없으면 `LLM_REASONING_EFFORT`를 씁니다 |
+| `CHROMA_DIR` | 공고 원문 색인을 저장할 폴더. 없으면 색인을 만들지 않고 `condition-analyses`는 404를 줍니다 |
+| `EMBEDDING_MODEL` | 색인과 검색에 쓰는 임베딩 모델. 기본 `text-embedding-3-small` |
 
 - **`LLM_PROVIDER=mock`은 LLM을 부르지 않습니다.** 조건은 항상 0개이고 `requirementsComplete: false`입니다. 기동할 때 WARNING이 한 줄 남습니다. Backend는 이 응답도 "분석 완료"로 기록하고 같은 공고를 다시 분석하지 않으므로, mock 서버를 운영 Backend에 연결하면 안 됩니다.
 - 서버 로그에는 호출별 시간, 입력·출력 토큰 수, 뽑은 조건 수, 빠진 조건 수와 이유, 후처리가 뺀 수(`noiseDropped`), 규칙별 적용 수(`refined`), 공고 단위 규칙으로 합쳐져 줄어든 수(`merged`)가 남습니다. 공고 본문, 인용문, API 키는 남기지 않습니다.
