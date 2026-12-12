@@ -21,7 +21,7 @@ LLM은 신청 기간이 아닌 기간(확인서 제출 기한, 조사 입력 기
 import re
 from dataclasses import dataclass
 
-from src.service.modules.document_analysis.period import date_spans
+from src.service.modules.document_analysis.period import SHORT_YEARS, date_spans
 from src.service.modules.document_analysis.sources import SourceDocument, normalize_whitespace
 
 # 낱말은 이 다섯 개에서 늘리지 않는다.
@@ -49,7 +49,6 @@ _HANGUL_KINDS = frozenset({"han", "phan"})
 # 글머리 기호는 글자가 다르면 다른 종류의 목록이다("□" 아래의 "-").
 _PER_CHARACTER_KINDS = frozenset({"dash", "sym"})
 # 날짜 앞의 "26."을 연도로 볼 범위(2020~2039년). 13~19는 목록 번호일 수 있어 넣지 않는다.
-_SHORT_YEARS = range(20, 40)
 _FULL_YEAR = re.compile(r"20\d{2}")
 
 
@@ -134,10 +133,11 @@ def _items(text: str) -> list[_Item]:
 def _is_short_year(text: str, number: int, after: int, date_starts: frozenset[int]) -> bool:
     """"26. 9. 1.(화)"의 26처럼 날짜 앞에 붙은 두 자리 연도인지. after는 "26." 바로 뒤의 위치다.
 
-    날짜 파서는 작은따옴표가 없는 두 자리 연도를 읽지 않아 날짜가 "9. 1.(화)"부터 잡힌다.
-    그대로 두면 "26."이 목록 번호가 되어 구절이 항목 이름에서 떨어져 나간다.
+    "26. 9. 1."처럼 점으로 이어진 모양은 날짜 파서가 연도까지 한 날짜로 읽으므로 여기까지 오지
+    않는다(날짜 안의 숫자는 번호로 보지 않는다). 여기서 걸리는 것은 "26. 9월 1일"처럼 파서가 연도로
+    읽지 않는 모양이다. 그대로 두면 "26."이 목록 번호가 되어 구절이 항목 이름에서 떨어져 나간다.
     """
-    if number not in _SHORT_YEARS:
+    if number not in SHORT_YEARS:
         return False
     start = after
     while start < len(text) and text[start] == " ":

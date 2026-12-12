@@ -3,8 +3,11 @@
 원문은 12/9 기준 공고 60건에 나온 모양을 줄여서 다시 쓴 것이다.
 """
 
+from datetime import date
+
 import pytest
 
+from src.service.modules.document_analysis.period import parse_period
 from src.service.modules.document_analysis.period_label import LABEL_WORDS, has_application_label
 from tests.source_fakes import body_source, hwp_source, pdf_source
 
@@ -181,6 +184,16 @@ def test_answer_deadline_of_a_survey_without_a_year_does_not_pass():
     )
 
     assert has_application_label(source, "~12.15.(화) 오전 09:00") is False
+
+
+def test_two_digit_year_passes_the_label_check_and_is_read_as_the_year():
+    # 항목 이름 확인만 두 자리 연도를 알아보면, 통과한 구절의 연도를 날짜 파서가 버린다.
+    source = body_source("1. 신청기간: 26. 3. 2.(월) ~ 3. 20.(금) 2. 제출서류: 신청서")
+    quote = "26. 3. 2.(월) ~ 3. 20.(금)"
+
+    assert has_application_label(source, quote) is True
+    period = parse_period(quote, published=date(2026, 4, 1))
+    assert (period.start, period.end) == (date(2026, 3, 2), date(2026, 3, 20))
 
 
 def test_item_number_thirteen_before_a_date_stays_an_item_number():
