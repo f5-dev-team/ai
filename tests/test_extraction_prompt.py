@@ -271,4 +271,8 @@ def test_prompt_period_example_fits_the_schema_and_copies_its_input():
     assert list(output) == list(build_json_schema()["properties"])
     assert output["conditions"] == []
     # 예시의 구절은 예시 입력에서 글자 그대로 복사한 것이어야 한다.
-    assert output[PERIOD_QUOTE_KEY] in example_input
+    # 빈 문자열은 어떤 글에도 들어 있으므로 비어 있지 않은지부터 본다.
+    quote = output[PERIOD_QUOTE_KEY]
+    assert isinstance(quote, str)
+    assert quote.strip()
+    assert quote in example_input
