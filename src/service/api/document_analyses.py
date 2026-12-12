@@ -55,4 +55,7 @@ def get_document_analysis(analysis_id: str, request: Request) -> DocumentAnalysi
         processing_status=job.status,
         requirements_complete=job.requirements_complete,
         requirements=job.requirements,
+        application_start_at=job.application_start_at,
+        application_end_at=job.application_end_at,
+        application_period_text=job.application_period_text,
     )

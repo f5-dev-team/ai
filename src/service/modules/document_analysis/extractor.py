@@ -2,6 +2,9 @@
 
 AnalysisInput → 입력 고르기 → 조각별 LLM 호출 → Pydantic 검증 → 인용문 원문 대조 → AnalysisOutput
 
+- 같은 호출에서 신청 기간 구절(applicationPeriodQuote)도 받는다. LLM은 구절만 고르고, 원문 대조를
+  통과한 구절에서 period.py가 날짜를 읽는다. 구절을 못 얻어도 requirementsComplete는 그대로다.
+  구절이 신청 기간 항목에 적힌 것이 아니면(period_label.py) 신청 기간으로 쓰지 않는다.
 - 조각 하나의 호출이 실패하면 그 조각만 빠지고 requirementsComplete가 false가 된다.
 - 시도한 호출이 전부 실패하면 ConditionExtractionError를 던진다(작업은 FAILED).
 - 분석 시작(AnalysisInput.started_at) 뒤 NEW_CALL_CUTOFF_SECONDS가 지나면 새 호출을 하지 않고
@@ -42,6 +45,8 @@ from src.service.modules.document_analysis.contract_validator import (
     OPERATORS,
 )
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
+from src.service.modules.document_analysis.period import ApplicationPeriod, choose_period
+from src.service.modules.document_analysis.period_label import has_application_label
 from src.service.modules.document_analysis.postprocess import refine as refine_requirement
 from src.service.modules.document_analysis.postprocess import refine_group
 from src.service.modules.document_analysis.priority import with_priority
@@ -56,13 +61,23 @@ from src.service.modules.document_analysis.selection import (
     SelectFn,
     select_all_sources,
 )
-from src.service.modules.document_analysis.sources import AnalysisInput, normalize_whitespace
+from src.service.modules.document_analysis.sources import (
+    AnalysisInput,
+    SourceKind,
+    normalize_whitespace,
+)
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "condition_extraction.md"
 SCHEMA_NAME = "scholarship_conditions"
+# LLM 출력에서 신청 기간 구절을 담는 키. 응답 계약의 키가 아니라 LLM과 주고받는 이름이다.
+PERIOD_QUOTE_KEY = "applicationPeriodQuote"
+# 신청 기간 항목에 적힌 것이 아닌 구절(period_label.py)을 어떻게 할지.
+# False: 구절이 없는 것으로 본다(시작·마감·원문 모두 None).
+# True: 날짜만 읽지 않고 원문은 남길 수 있다.
+KEEP_UNLABELED_PERIOD_TEXT = False
 
 # 동시에 보내는 LLM 호출 수
 MAX_CONCURRENT_CALLS = 4
@@ -129,6 +144,12 @@ class _UnitResult:
     refined: Counter = field(default_factory=Counter)
     input_tokens: int = 0
     output_tokens: int = 0
+    # 이 조각의 신청 기간 구절(원문 대조를 통과하고 공백을 정리한 것). 없으면 None
+    period_quote: str | None = None
+    # period_quote가 신청 기간 항목에 적힌 것인지(period_label.py). 구절이 없으면 뜻이 없다.
+    period_quote_labeled: bool = False
+    # LLM이 준 구절이 원문에 없어 버렸다. 조건의 dropped와 달리 requirementsComplete에 쓰지 않는다.
+    period_quote_dropped: bool = False
 
 
 def build_json_schema() -> dict[str, Any]:
@@ -166,8 +187,13 @@ def build_json_schema() -> dict[str, Any]:
     }
     return {
         "type": "object",
-        "properties": {"conditions": {"type": "array", "items": condition}},
-        "required": ["conditions"],
+        "properties": {
+            "conditions": {"type": "array", "items": condition},
+            # conditions 뒤에 둔다. 모델은 조건을 다 쓴 뒤에 이 키를 쓰므로 조건 출력이 이 키의
+            # 영향을 받지 않는다.
+            PERIOD_QUOTE_KEY: {"type": ["string", "null"]},
+        },
+        "required": ["conditions", PERIOD_QUOTE_KEY],
         "additionalProperties": False,
     }
 
@@ -251,12 +277,22 @@ class ConditionExtractor:
             and not_started == 0
             and dropped == 0
         )
+        # 신청 기간은 complete를 정한 뒤에 따로 구한다. 구절이 없거나 버려져도 complete는 그대로다.
+        period_quotes = [
+            (result.period_quote, result.period_quote_labeled)
+            for result in results
+            if result.period_quote is not None
+        ]
+        period = _application_period(
+            analysis_input, period_quotes, keep_unlabeled_text=KEEP_UNLABELED_PERIOD_TEXT
+        )
         logger.info(
             "조건 추출 완료 scholarshipId=%s version=%s model=%s effort=%s promptVersion=%s "
             "units=%d failed=%d notStarted=%d extracted=%d kept=%d dropped=%d downgraded=%d "
             "textCleared=%d gpaScaleCleared=%d deduped=%d complete=%s "
             "inputTokens=%d outputTokens=%d seconds=%.3f noiseDropped=%d refined=%s merged=%d "
-            "priority=%s",
+            "priority=%s periodQuotes=%d periodQuotesDropped=%d period=%s "
+            "periodQuotesUnlabeled=%d",
             analysis_input.scholarship_id,
             analysis_input.scholarship_version,
             self._llm.model,
@@ -280,8 +316,14 @@ class ConditionExtractor:
             _format_reasons(refined),
             merged,
             _format_priorities(requirements),
+            len(period_quotes),
+            sum(result.period_quote_dropped for result in results),
+            _period_kind(period),
+            sum(not labeled for _, labeled in period_quotes),
         )
-        return AnalysisOutput(requirements_complete=complete, requirements=requirements)
+        return AnalysisOutput(
+            requirements_complete=complete, requirements=requirements, application_period=period
+        )
 
     def _run_unit(
         self, unit: ExtractionUnit, index: SourceIndex, system_prompt: str, started_at: float
@@ -310,7 +352,7 @@ class ConditionExtractor:
                     json_schema=self._json_schema,
                     timeout=timeout,
                 )
-                items = _parse_conditions(response.text)
+                items, period_quote = _parse_output(response.text)
             except Exception as exc:  # 이 조각만 실패로 끝낸다. 다른 조각의 결과는 유지한다.
                 retry = isinstance(exc, LlmCallError) and exc.retryable and attempt == 1
                 self._log_failure(label, attempt, exc, self._clock() - call_started, retry)
@@ -343,10 +385,20 @@ class ConditionExtractor:
                         continue
                     requirement = refined.requirement
                 result.requirements.append(requirement)
+            if period_quote is not None:
+                # 조건의 인용문과 같은 대조다. 이 조각의 출처에 글자 그대로 없으면 버린다.
+                period_match = index.locate(period_quote)
+                if period_match is None:
+                    result.period_quote_dropped = True
+                else:
+                    result.period_quote = period_match.quote
+                    result.period_quote_labeled = has_application_label(
+                        unit.source, period_match.quote
+                    )
             logger.info(
                 "LLM 호출 %s attempt=%d seconds=%.3f inputTokens=%d outputTokens=%d "
                 "extracted=%d kept=%d dropped=%d downgraded=%d textCleared=%d gpaScaleCleared=%d "
-                "reasons=%s noiseDropped=%d refined=%s",
+                "reasons=%s noiseDropped=%d refined=%s periodQuote=%s",
                 label,
                 attempt,
                 self._clock() - call_started,
@@ -361,6 +413,7 @@ class ConditionExtractor:
                 _format_reasons(result.dropped),
                 result.noise_dropped,
                 _format_reasons(result.refined),
+                _period_quote_status(result),
             )
             return result
 
@@ -391,7 +444,12 @@ class _BadOutput(Exception):
     """LLM 응답이 {"conditions": [...]} 모양이 아니다."""
 
 
-def _parse_conditions(text: str) -> list[object]:
+def _parse_output(text: str) -> tuple[list[object], str | None]:
+    """LLM 응답에서 조건 목록과 신청 기간 구절을 꺼낸다.
+
+    조건 목록이 없으면 _BadOutput(호출 실패)이다. 신청 기간 키는 없거나 문자열이 아니거나 공백뿐이면
+    구절 없음(None)으로 본다. 그것 때문에 조건까지 버리지 않는다.
+    """
     try:
         data = json.loads(text)
     except ValueError:
@@ -399,7 +457,60 @@ def _parse_conditions(text: str) -> list[object]:
     conditions = data.get("conditions") if isinstance(data, dict) else None
     if not isinstance(conditions, list):
         raise _BadOutput
-    return conditions
+    quote = data.get(PERIOD_QUOTE_KEY)
+    if not isinstance(quote, str) or not normalize_whitespace(quote):
+        quote = None
+    return conditions, quote
+
+
+def _application_period(
+    analysis_input: AnalysisInput,
+    quotes: list[tuple[str, bool]],
+    *,
+    keep_unlabeled_text: bool,
+) -> ApplicationPeriod | None:
+    """원문 대조를 통과한 구절들(본문 먼저, 그다음 첨부 순서)에서 신청 기간을 정한다.
+
+    quotes는 (구절, 신청 기간 항목에 적힌 것인지)다. 항목에 적힌 구절 가운데 날짜가 읽히는 첫 구절을
+    쓰고, 그런 구절이 없으면 첫 구절을 원문만으로 쓴다. 쓸 구절이 없으면 None.
+
+    항목에 적히지 않은 구절에서는 날짜를 읽지 않는다. keep_unlabeled_text가 False면 그 구절은 없는
+    것으로 보고, True면 날짜를 읽지 않는 후보로 남긴다. 그때는 날짜를 낸 구절이 없으면 출처 순서의
+    첫 구절이 원문만으로 남는다.
+    """
+    labeled = [quote for quote, is_labeled in quotes if is_labeled]
+    period = None
+    if labeled:
+        period = choose_period(
+            labeled,
+            published=analysis_input.published_date,
+            title=analysis_input.title,
+            body=_body_text(analysis_input),
+        )
+    if keep_unlabeled_text and quotes and (period is None or not period.has_date):
+        return ApplicationPeriod(text=quotes[0][0].strip())
+    return period
+
+
+def _body_text(analysis_input: AnalysisInput) -> str | None:
+    for source in analysis_input.sources:
+        if source.kind is SourceKind.BODY:
+            return " ".join(page.text for page in source.pages)
+    return None
+
+
+def _period_kind(period: ApplicationPeriod | None) -> str:
+    """로그용. 날짜를 읽었으면 dates, 원문만 있으면 text, 구절이 없으면 none."""
+    if period is None or period.text is None:
+        return "none"
+    return "dates" if period.has_date else "text"
+
+
+def _period_quote_status(result: _UnitResult) -> str:
+    """로그용. 구절의 내용은 담지 않는다."""
+    if result.period_quote is not None:
+        return "found" if result.period_quote_labeled else "unlabeled"
+    return "not_found" if result.period_quote_dropped else "none"
 
 
 @dataclass(frozen=True)

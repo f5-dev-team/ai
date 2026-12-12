@@ -1,11 +1,13 @@
 """프롬프트 파일과 구조화 출력 스키마가 Backend 계약의 이름과 어긋나지 않는지 확인한다."""
 
+import json
 import re
 
 import pytest
 
 from src.service.modules.document_analysis.contract_validator import FIELDS, OPERATORS
 from src.service.modules.document_analysis.extractor import (
+    PERIOD_QUOTE_KEY,
     PROMPT_PATH,
     PROMPT_VERSION,
     build_json_schema,
@@ -208,3 +210,65 @@ def test_prompt_keeps_grade_and_gpa_as_value_conditions_next_to_other_qualificat
     assert "위 규칙은 `enrollmentStatus`에만 쓴다" in section
     assert "`grade` / `EQ` / 2" in section
     assert "`previousSemesterGpa` / `GTE` / 3.5" in section
+
+
+# ---------- v4: 신청 기간 구절 ----------
+
+
+def test_prompt_version_is_v4():
+    assert PROMPT_VERSION == "v4"
+
+
+def test_schema_puts_the_period_quote_after_the_conditions_and_allows_null():
+    schema = build_json_schema()
+
+    # 모델은 스키마의 키 순서대로 쓴다. 조건을 다 쓴 뒤에 신청 기간 구절을 쓰게 한다.
+    assert list(schema["properties"]) == ["conditions", "applicationPeriodQuote"]
+    assert schema["required"] == ["conditions", "applicationPeriodQuote"]
+    assert schema["properties"]["applicationPeriodQuote"] == {"type": ["string", "null"]}
+    assert PERIOD_QUOTE_KEY == "applicationPeriodQuote"
+
+
+def test_prompt_has_an_application_period_section_added_after_the_v3_text():
+    prompt = load_prompt()
+    section = _section("신청 기간")
+
+    assert f"`{PERIOD_QUOTE_KEY}`" in section
+    assert "그대로 복사" in section
+    assert "`null`" in section
+    # v3의 절은 그대로 두고 맨 끝에 덧붙였다.
+    assert prompt.index("## 예시") < prompt.index("## 신청 기간")
+    assert prompt.rstrip().endswith(section.rstrip())
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["서류 제출 기한", "결과 발표일", "근로 기간", "지급 기간", "다른 장학금의 신청 기간"],
+)
+def test_prompt_says_which_dates_are_not_the_application_period(phrase):
+    assert phrase in _section("신청 기간")
+
+
+def test_prompt_tells_the_model_not_to_compute_or_rewrite_dates():
+    section = _section("신청 기간")
+
+    assert "날짜를 계산하거나 다른 형식으로 고쳐 쓰지 않는다" in section
+    assert "추측해서 채우지 않는다" in section
+
+
+def test_prompt_keeps_the_application_period_out_of_the_conditions():
+    assert "신청 기간" in _section("뽑지 않는 것")
+    assert "`conditions`에 넣지 않는다" in _section("신청 기간")
+
+
+def test_prompt_period_example_fits_the_schema_and_copies_its_input():
+    section = _section("신청 기간")
+    blocks = re.findall(r"```(?:json)?\n(.*?)\n```", section, flags=re.DOTALL)
+    assert len(blocks) == 2
+    example_input, example_output = blocks
+
+    output = json.loads(example_output)
+    assert list(output) == list(build_json_schema()["properties"])
+    assert output["conditions"] == []
+    # 예시의 구절은 예시 입력에서 글자 그대로 복사한 것이어야 한다.
+    assert output[PERIOD_QUOTE_KEY] in example_input

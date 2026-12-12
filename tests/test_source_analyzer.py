@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import ExitStack
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from src.service.modules.document_analysis.extractor import (
     ConditionExtractor,
 )
 from src.service.modules.document_analysis.llm import LlmErrorKind
+from src.service.modules.document_analysis.period import ApplicationPeriod
 from src.service.modules.document_analysis.schemas import (
     AnalysisDocument,
     DocumentAnalysisRequest,
@@ -28,7 +30,7 @@ from src.service.modules.document_analysis.schemas import (
 from src.service.modules.document_analysis.sources import AnalysisInput, SourceKind, SourceLoader
 from tests.contract_json import NO_PERIOD, assert_same_json, load_fixture
 from tests.fakes import WAIT_SECONDS
-from tests.llm_fakes import FakeLlmClient, cond, llm_error
+from tests.llm_fakes import FakeLlmClient, answer, cond, llm_error
 from tests.source_fakes import FakeStore, make_pdf
 
 URL = "/api/ai/document-analyses"
@@ -234,7 +236,7 @@ def test_api_returns_extracted_conditions_in_contract_form(make_client, tmp_path
                     "priority": 2,
                 },
             ],
-            # 신청 기간 추출은 아직 연결하지 않았다. 키만 나가고 값은 null이다.
+            # 가짜 LLM이 신청 기간 구절을 주지 않았다. 키만 나가고 값은 null이다.
             **NO_PERIOD,
         },
     )
@@ -345,3 +347,118 @@ def test_extract_receives_analysis_input_and_its_output_is_returned(tmp_path):
         ("3001", SourceKind.PDF),
     ]
     assert sources[1].pages[0].page == 1
+
+
+# ---------- 신청 기간: 요청의 게시일·제목 → 추출 → 응답 ----------
+
+PERIOD_QUOTE = "12. 1.(화) ~ 12. 18.(금)"
+PERIOD_BODY = f"{BODY} 신청기간: {PERIOD_QUOTE} 접수방법: 방문"
+
+
+def test_published_date_and_title_reach_the_extract_function(tmp_path):
+    received: list[AnalysisInput] = []
+
+    def extract(analysis_input: AnalysisInput) -> AnalysisOutput:
+        received.append(analysis_input)
+        return AnalysisOutput(requirements_complete=True, requirements=[])
+
+    request = DocumentAnalysisRequest(
+        scholarship_id="1001",
+        scholarship_version=2,
+        source_text=BODY,
+        documents=[],
+        published_date="2026-11-20",
+        title="2026년 2학기 장학생 선발",
+    )
+    analyzer_with(FakeStore(), tmp_path, extract)(request)
+
+    (analysis_input,) = received
+    assert analysis_input.published_date == date(2026, 11, 20)
+    assert analysis_input.title == "2026년 2학기 장학생 선발"
+
+
+def test_period_is_kept_when_a_skipped_document_forces_incomplete(tmp_path):
+    period = ApplicationPeriod(end=date(2026, 12, 18), text="12월 18일까지")
+
+    def extract(analysis_input: AnalysisInput) -> AnalysisOutput:
+        return AnalysisOutput(
+            requirements_complete=True, requirements=[], application_period=period
+        )
+
+    analyzer = analyzer_with(FakeStore(), tmp_path, extract)  # 첨부는 가짜 S3에 없어 건너뛴다
+
+    output = analyzer(make_request(BODY, [("3001", "k/a.pdf")]))
+
+    assert output.requirements_complete is False
+    assert output.application_period == period
+
+
+def period_request_body(**changes) -> dict:
+    body = load_fixture("document_analysis_request_text_only.json")
+    body["sourceText"] = PERIOD_BODY
+    body.update(changes)
+    return body
+
+
+def test_api_returns_the_period_read_from_the_quote_with_the_year_of_the_published_date(
+    make_client, tmp_path
+):
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+    client = make_client(analyzer_with(FakeStore(), tmp_path, ConditionExtractor(llm)))
+
+    result = run_request(client, period_request_body(publishedDate="2026-11-20", title="장학 공고"))
+
+    assert_same_json(
+        result,
+        {
+            "analysisId": result["analysisId"],
+            "scholarshipId": result["scholarshipId"],
+            "scholarshipVersion": result["scholarshipVersion"],
+            "processingStatus": "COMPLETED",
+            "requirementsComplete": True,
+            "requirements": [],
+            "applicationStartAt": "2026-12-01",
+            "applicationEndAt": "2026-12-18",
+            "applicationPeriodText": PERIOD_QUOTE,
+        },
+    )
+
+
+def test_api_reads_the_year_from_the_weekday_when_the_published_date_is_missing(
+    make_client, tmp_path
+):
+    # 게시일이 없다. 제목의 연도(2026)와 그 전 해 가운데 화·금요일이 맞는 해는 2026년뿐이다.
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+    client = make_client(analyzer_with(FakeStore(), tmp_path, ConditionExtractor(llm)))
+
+    result = run_request(
+        client, period_request_body(publishedDate=None, title="2026년 2학기 장학생 선발")
+    )
+
+    assert (result["applicationStartAt"], result["applicationEndAt"]) == (
+        "2026-12-01",
+        "2026-12-18",
+    )
+
+
+def test_api_sends_only_the_text_when_the_llm_quote_is_not_a_readable_date(make_client, tmp_path):
+    llm = FakeLlmClient([answer([], "접수방법: 방문")])
+    client = make_client(analyzer_with(FakeStore(), tmp_path, ConditionExtractor(llm)))
+
+    result = run_request(client, period_request_body(publishedDate="2026-11-20"))
+
+    assert (result["applicationStartAt"], result["applicationEndAt"]) == (None, None)
+    assert result["applicationPeriodText"] == "접수방법: 방문"
+    assert result["requirementsComplete"] is True
+
+
+def test_api_sends_no_period_when_the_llm_quote_is_not_in_the_notice(make_client, tmp_path):
+    llm = FakeLlmClient([answer([], "12. 1.(화) ~ 12. 28.(월)")])
+    client = make_client(analyzer_with(FakeStore(), tmp_path, ConditionExtractor(llm)))
+
+    result = run_request(client, period_request_body(publishedDate="2026-11-20"))
+
+    assert result["processingStatus"] == "COMPLETED"
+    assert result["requirementsComplete"] is True
+    for key, value in NO_PERIOD.items():
+        assert result[key] is value

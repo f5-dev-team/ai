@@ -6,6 +6,7 @@
 import shutil
 import zipfile
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 import pymupdf
@@ -71,6 +72,8 @@ def make_input(
     *sources: SourceDocument,
     skipped: tuple[SkippedDocument, ...] = (),
     started_at: float = 1000.0,
+    published_date: date | None = None,
+    title: str | None = None,
 ) -> AnalysisInput:
     return AnalysisInput(
         scholarship_id="1001",
@@ -78,6 +81,8 @@ def make_input(
         sources=tuple(sources),
         skipped=skipped,
         started_at=started_at,
+        published_date=published_date,
+        title=title,
     )
 
 

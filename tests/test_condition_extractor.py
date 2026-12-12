@@ -1,10 +1,13 @@
 """조건 추출기: LLM 출력 → 검증 → 인용문 대조 → AnalysisOutput. 가짜 LLM만 쓴다."""
 
+import json
 import logging
 import time
+from datetime import date
 
 import pytest
 
+from src.service.modules.document_analysis import extractor as extractor_module
 from src.service.modules.document_analysis.analyzer import AnalysisOutput
 from src.service.modules.document_analysis.contract_validator import validate_requirements
 from src.service.modules.document_analysis.extractor import (
@@ -20,10 +23,11 @@ from src.service.modules.document_analysis.extractor import (
     load_prompt,
 )
 from src.service.modules.document_analysis.llm import LlmErrorKind
+from src.service.modules.document_analysis.period import ApplicationPeriod
 from src.service.modules.document_analysis.schemas import Requirement, SourceLocation
 from src.service.modules.document_analysis.sources import SkippedDocument, SkipReason
 from tests.fakes import FakeClock
-from tests.llm_fakes import FakeLlmClient, cond, llm_error
+from tests.llm_fakes import FakeLlmClient, answer, cond, llm_error
 from tests.source_fakes import body_source, hwp_source, make_input, pdf_source
 
 BODY = (
@@ -159,11 +163,11 @@ def test_duplicates_are_still_removed_before_priority_is_assigned():
     assert [r.priority for r in output.requirements] == [1]
 
 
-def test_prompt_version_and_llm_schema_are_unchanged_by_priority():
-    # 등급은 코드가 정한다. LLM에는 묻지 않으므로 프롬프트와 출력 스키마는 v3 그대로다.
+def test_priority_is_not_asked_from_the_llm():
+    # 등급은 코드가 정한다. LLM에는 묻지 않으므로 프롬프트와 조건 스키마에 priority가 없다.
+    # (프롬프트 버전은 신청 기간 절을 더하면서 v4가 됐다. 버전 확인은 test_extraction_prompt.py)
     condition = build_json_schema()["properties"]["conditions"]["items"]
 
-    assert PROMPT_VERSION == "v3"
     assert "priority" not in condition["properties"]
     assert "priority" not in load_prompt()
 
@@ -1163,3 +1167,357 @@ def test_refine_off_keeps_listed_eq_conditions():
     output = make_extractor(llm, refine=False)(body_input(COUNTRY_BODY))
 
     assert [r.operator for r in output.requirements] == ["GTE", *["EQ"] * 6]
+
+
+# ---------- 신청 기간: LLM은 구절만 고르고, 대조를 통과한 구절에서 코드가 날짜를 읽는다 ----------
+
+PERIOD_QUOTE = "2026. 11. 24.(화) 09:00 ~ 12. 8.(화) 18:00"
+PERIOD_BODY = f"지원 자격: 3학년 이상. 신청기간: {PERIOD_QUOTE} 접수방법: 이메일"
+PERIOD = ApplicationPeriod(start=date(2026, 11, 24), end=date(2026, 12, 8), text=PERIOD_QUOTE)
+ATTACHMENT_QUOTE = "2026년 11월 20일(금) ~ 2026년 12월 4일(금)"
+ATTACHMENT_PERIOD = ApplicationPeriod(
+    start=date(2026, 11, 20), end=date(2026, 12, 4), text=ATTACHMENT_QUOTE
+)
+NO_DATE_QUOTE = "예산 소진 시까지 수시 접수"
+
+
+def body_and_attachment(body_text: str, attachment_text: str, **options):
+    """본문과 첨부 하나. 가짜 LLM은 "본문 표식", "첨부 표식"으로 조각을 가린다."""
+    return make_input(
+        body_source(f"본문 표식 {body_text}"),
+        hwp_source("3002", f"첨부 표식 {attachment_text}"),
+        **options,
+    )
+
+
+def period_llm(body_quote: object, attachment_quote: object) -> FakeLlmClient:
+    return FakeLlmClient(
+        by_marker={
+            "본문 표식": [answer([], body_quote)],
+            "첨부 표식": [answer([], attachment_quote)],
+        }
+    )
+
+
+def test_period_quote_from_the_llm_becomes_the_application_period():
+    llm = FakeLlmClient([answer([GRADE], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.application_period == PERIOD
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert output.requirements_complete is True
+
+
+def test_period_quote_that_is_not_in_the_source_is_discarded(caplog):
+    # 모델이 날짜를 고쳐 썼다(12. 8. → 12. 18.). 원문에 없는 구절에서는 날짜를 읽지 않는다.
+    llm = FakeLlmClient([answer([GRADE], "2026. 11. 24.(화) 09:00 ~ 12. 18.(화) 18:00")])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.application_period is None
+    # 신청 기간을 못 얻은 것은 조건을 빠짐없이 뽑았는지와 관계없다.
+    assert output.requirements_complete is True
+    assert [r.field for r in output.requirements] == ["grade"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuote=not_found" in logs
+    assert "periodQuotes=0 periodQuotesDropped=1 period=none" in logs
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            json.dumps({"conditions": [GRADE]}, ensure_ascii=False), id="키 없음(v3 모양)"
+        ),
+        pytest.param(answer([GRADE], None), id="null"),
+        pytest.param(answer([GRADE], ""), id="빈 문자열"),
+        pytest.param(answer([GRADE], " \n "), id="공백뿐"),
+        pytest.param(answer([GRADE], 20261124), id="숫자"),
+        pytest.param(answer([GRADE], [PERIOD_QUOTE]), id="배열"),
+        pytest.param(answer([GRADE], {"text": PERIOD_QUOTE}), id="객체"),
+    ],
+)
+def test_missing_or_non_text_period_quote_means_no_period_and_is_not_a_failure(response, caplog):
+    llm = FakeLlmClient([response])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.application_period is None
+    assert output.requirements_complete is True
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert len(llm.calls) == 1  # 다시 부르지 않는다
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "LLM 호출 실패" not in logs
+    assert "periodQuote=none" in logs
+    assert "periodQuotes=0 periodQuotesDropped=0 period=none" in logs
+
+
+def test_body_candidate_is_used_before_an_attachment_candidate():
+    analysis_input = body_and_attachment(f"신청기간: {PERIOD_QUOTE}", f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(PERIOD_QUOTE, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == PERIOD
+
+
+def test_attachment_candidate_is_used_when_the_body_has_none():
+    analysis_input = body_and_attachment("지원 자격 안내", f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(None, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == ATTACHMENT_PERIOD
+
+
+def test_first_candidate_with_a_readable_date_wins_over_an_earlier_one_without():
+    analysis_input = body_and_attachment(NO_DATE_QUOTE, f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(NO_DATE_QUOTE, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == ATTACHMENT_PERIOD
+
+
+def test_without_any_readable_date_the_first_candidate_is_kept_as_text_only():
+    analysis_input = body_and_attachment(NO_DATE_QUOTE, "접수 일정은 추후 공지")
+
+    output = make_extractor(period_llm(NO_DATE_QUOTE, "추후 공지"))(analysis_input)
+
+    assert output.application_period == ApplicationPeriod(start=None, end=None, text=NO_DATE_QUOTE)
+
+
+def test_period_quote_is_checked_against_its_own_source_only():
+    # 본문 호출이 첨부에만 있는 구절을 돌려주면 버린다.
+    analysis_input = body_and_attachment("지원 자격 안내", f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(ATTACHMENT_QUOTE, None))(analysis_input)
+
+    assert output.application_period is None
+
+
+def test_period_text_is_returned_with_normalized_whitespace():
+    body = "신청기간:\n2026. 11. 24.(화)   09:00 ~\n12. 8.(화) 18:00"
+    llm = FakeLlmClient([answer([], "2026. 11. 24.(화) 09:00 ~\n12. 8.(화) 18:00")])
+
+    output = make_extractor(llm)(body_input(body))
+
+    assert output.application_period == PERIOD
+
+
+def test_quote_with_several_periods_keeps_the_text_but_no_dates():
+    # 1차·2차처럼 날짜가 셋 이상이면 어느 것이 마감인지 정하지 않는다. 원문만 남긴다.
+    quote = "1차 2026. 11. 2. ~ 11. 6. / 2차 2026. 12. 1. ~ 12. 4."
+    llm = FakeLlmClient([answer([], quote)])
+
+    output = make_extractor(llm)(body_input(f"신청기간: {quote}"))
+
+    assert output.application_period == ApplicationPeriod(start=None, end=None, text=quote)
+
+
+@pytest.mark.parametrize(
+    ("quote", "published", "expected"),
+    [
+        pytest.param(
+            "12. 1. ~ 12. 18.",
+            date(2026, 11, 20),
+            (date(2026, 12, 1), date(2026, 12, 18)),
+            id="게시월 뒤의 달은 게시일의 해",
+        ),
+        pytest.param(
+            "1. 5. ~ 1. 15.",
+            date(2026, 12, 20),
+            (date(2027, 1, 5), date(2027, 1, 15)),
+            id="게시월보다 앞선 달은 다음 해",
+        ),
+    ],
+)
+def test_year_comes_from_the_published_date_when_the_quote_has_none(quote, published, expected):
+    llm = FakeLlmClient([answer([], quote)])
+    analysis_input = body_input(f"신청기간: {quote}", published_date=published)
+
+    period = make_extractor(llm)(analysis_input).application_period
+
+    assert (period.start, period.end, period.text) == (*expected, quote)
+
+
+def test_without_published_date_the_title_year_counts_only_when_a_weekday_confirms_it():
+    title = "2026년 2학기 장학생 선발"
+
+    def run(quote: str) -> ApplicationPeriod:
+        llm = FakeLlmClient([answer([], quote)])
+        return make_extractor(llm)(
+            body_input(f"접수 마감: {quote}", title=title)
+        ).application_period
+
+    # 2026-12-18은 금요일이다. 요일이 맞는 해가 하나뿐이라 그 해로 읽는다.
+    assert run("12월 18일(금)까지") == ApplicationPeriod(
+        start=None, end=date(2026, 12, 18), text="12월 18일(금)까지"
+    )
+    # 요일이 없으면 연도를 확인할 수 없다. 제목의 연도를 쓰지 않고 원문만 남긴다.
+    assert run("12월 18일까지") == ApplicationPeriod(start=None, end=None, text="12월 18일까지")
+
+
+def test_period_from_one_source_survives_a_failed_call_on_another():
+    llm = FakeLlmClient(
+        by_marker={
+            "본문 표식": [answer([], PERIOD_QUOTE)],
+            "첨부 표식": [llm_error(LlmErrorKind.TIMEOUT)],
+        }
+    )
+    analysis_input = body_and_attachment(f"신청기간: {PERIOD_QUOTE}", "첨부 내용")
+
+    output = make_extractor(llm)(analysis_input)
+
+    assert output.application_period == PERIOD
+    assert output.requirements_complete is False  # 첨부 조각의 조건을 못 뽑았다
+
+
+def test_dropped_condition_lowers_complete_but_keeps_the_period():
+    llm = FakeLlmClient([answer([cond("원문에 없는 인용문")], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.requirements_complete is False
+    assert output.requirements == []
+    assert output.application_period == PERIOD
+
+
+def test_period_quote_is_not_turned_into_a_condition():
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.requirements == []
+    assert output.requirements_complete is True
+    assert output.application_period == PERIOD
+
+
+def test_period_logs_have_kinds_and_counts_but_no_quote_text(caplog):
+    analysis_input = body_and_attachment(f"신청기간: {PERIOD_QUOTE}", "첨부 내용")
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(period_llm(PERIOD_QUOTE, "원문에 없는 기간"))(analysis_input)
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "documentId=- part=1/1" in logs and "periodQuote=found" in logs
+    assert "periodQuote=not_found" in logs
+    assert "periodQuotes=1 periodQuotesDropped=1 period=dates" in logs
+    for text in (PERIOD_QUOTE, "11. 24.", "12. 8.", "원문에 없는 기간", "신청기간"):
+        assert text not in logs
+
+
+# ---------- 신청 기간 항목에 적힌 구절인지 확인 (period_label.py) ----------
+# 구절이 있는 줄에도 목록의 제목에도 신청·접수·모집·지원·추천이 없으면 신청 기간으로 쓰지 않는다.
+# 그런 구절의 원문을 남길지는 KEEP_UNLABELED_PERIOD_TEXT가 정한다. 두 값을 모두 확인한다.
+
+UNLABELED_QUOTE = "2026. 9. 4.(금), 12:00까지"
+UNLABELED_BODY = (
+    "□ 2026-2학기 근로장학생 '참여 확인서' 제출 (필수) "
+    f"1. 제출방법: 온라인 양식 작성 2. 제출기한: {UNLABELED_QUOTE} * 기한 엄수"
+)
+
+
+@pytest.fixture
+def keep_unlabeled_text(monkeypatch, request):
+    monkeypatch.setattr(extractor_module, "KEEP_UNLABELED_PERIOD_TEXT", request.param)
+    return request.param
+
+
+drop_unlabeled = pytest.mark.parametrize("keep_unlabeled_text", [False], indirect=True)
+keep_text_of_unlabeled = pytest.mark.parametrize("keep_unlabeled_text", [True], indirect=True)
+either_way = pytest.mark.parametrize("keep_unlabeled_text", [False, True], indirect=True)
+
+
+@drop_unlabeled
+def test_unlabeled_quote_means_no_period(keep_unlabeled_text, caplog):
+    llm = FakeLlmClient([answer([GRADE], UNLABELED_QUOTE)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(f"3학년 이상 {UNLABELED_BODY}"))
+
+    assert output.application_period is None
+    # 신청 기간을 쓰지 않은 것은 조건을 빠짐없이 뽑았는지와 관계없다.
+    assert output.requirements_complete is True
+    assert [r.field for r in output.requirements] == ["grade"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuote=unlabeled" in logs
+    assert "periodQuotes=1 periodQuotesDropped=0 period=none periodQuotesUnlabeled=1" in logs
+    for text in (UNLABELED_QUOTE, "9. 4.", "제출기한"):
+        assert text not in logs
+
+
+@keep_text_of_unlabeled
+def test_unlabeled_quote_keeps_its_text_without_dates(keep_unlabeled_text, caplog):
+    llm = FakeLlmClient([answer([], UNLABELED_QUOTE)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(UNLABELED_BODY))
+
+    assert output.application_period == ApplicationPeriod(
+        start=None, end=None, text=UNLABELED_QUOTE
+    )
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuotes=1 periodQuotesDropped=0 period=text periodQuotesUnlabeled=1" in logs
+
+
+@either_way
+def test_labeled_attachment_quote_is_used_when_the_body_quote_is_unlabeled(keep_unlabeled_text):
+    analysis_input = body_and_attachment(UNLABELED_BODY, f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(UNLABELED_QUOTE, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == ATTACHMENT_PERIOD
+
+
+@drop_unlabeled
+def test_labeled_text_only_quote_is_used_when_the_body_quote_is_unlabeled(keep_unlabeled_text):
+    analysis_input = body_and_attachment(UNLABELED_BODY, NO_DATE_QUOTE)
+
+    output = make_extractor(period_llm(UNLABELED_QUOTE, NO_DATE_QUOTE))(analysis_input)
+
+    assert output.application_period == ApplicationPeriod(start=None, end=None, text=NO_DATE_QUOTE)
+
+
+@keep_text_of_unlabeled
+def test_first_quote_in_source_order_is_the_text_when_no_date_is_read(keep_unlabeled_text):
+    # 날짜를 낸 구절이 없다. 원문은 출처 순서의 첫 구절(본문)을 남긴다.
+    analysis_input = body_and_attachment(UNLABELED_BODY, NO_DATE_QUOTE)
+
+    output = make_extractor(period_llm(UNLABELED_QUOTE, NO_DATE_QUOTE))(analysis_input)
+
+    assert output.application_period == ApplicationPeriod(
+        start=None, end=None, text=UNLABELED_QUOTE
+    )
+
+
+@either_way
+def test_quote_under_a_labeled_list_title_is_used(keep_unlabeled_text):
+    # 구절 앞에는 붙임표뿐이지만 목록의 제목("1) 1차 온라인 접수")에 낱말이 있다.
+    body = f"3. 선발 일정 1) 1차 온라인 접수 - {PERIOD_QUOTE} 2) 2차 우편 접수 - 추후 안내"
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(body))
+
+    assert output.application_period == PERIOD
+
+
+@either_way
+def test_labeled_quote_is_reported_as_found_in_the_logs(keep_unlabeled_text, caplog):
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input(PERIOD_BODY))
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuote=found" in logs
+    assert "periodQuotes=1 periodQuotesDropped=0 period=dates periodQuotesUnlabeled=0" in logs
+
+
+def test_llm_schema_asks_for_the_period_quote_after_the_conditions():
+    llm = FakeLlmClient()
+
+    make_extractor(llm)(body_input())
+
+    (call,) = llm.calls
+    assert list(call.json_schema["properties"]) == ["conditions", "applicationPeriodQuote"]

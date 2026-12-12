@@ -18,6 +18,7 @@ from src.service.modules.document_analysis.llm import (
     build_llm_client,
     resolve_provider,
 )
+from src.service.modules.document_analysis.period import ApplicationPeriod
 from src.service.modules.document_analysis.schemas import DocumentAnalysisRequest, Requirement
 from src.service.modules.document_analysis.sources import AnalysisInput, SourceLoader
 
@@ -28,6 +29,8 @@ logger = logging.getLogger(__name__)
 class AnalysisOutput:
     requirements_complete: bool
     requirements: list[Requirement] = field(default_factory=list)
+    # 신청 기간. 구절을 찾지 못했으면 None이다. requirements_complete와는 관계없다.
+    application_period: ApplicationPeriod | None = None
 
 
 AnalyzeFn = Callable[[DocumentAnalysisRequest], AnalysisOutput]

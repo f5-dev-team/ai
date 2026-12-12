@@ -137,6 +137,11 @@ def choose_period(
     return first or ApplicationPeriod()
 
 
+def date_spans(text: str) -> list[tuple[int, int]]:
+    """글에서 날짜로 읽히는 부분의 위치(시작, 끝). 날짜 안의 숫자를 목록 번호와 구분할 때 쓴다."""
+    return [(token.start, token.end) for token in _tokens(text)]
+
+
 def _read_dates(
     text: str, published: date | None, hint_years: Sequence[int]
 ) -> tuple[date | None, date | None]:

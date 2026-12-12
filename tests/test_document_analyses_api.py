@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from contextlib import ExitStack
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,6 +19,7 @@ from src.service.modules.document_analysis.jobs import (
     ANALYSIS_DEADLINE_SECONDS,
     JOB_RETENTION_SECONDS,
 )
+from src.service.modules.document_analysis.period import ApplicationPeriod
 from src.service.modules.document_analysis.schemas import (
     ANALYSIS_ID_PATTERN,
     DocumentAnalysisResult,
@@ -569,3 +571,83 @@ def test_app_shutdown_cancels_queued_job_and_does_not_wait_for_running_one(block
     assert jobs.wait(first, WAIT_SECONDS)
     assert jobs.wait(second, WAIT_SECONDS)
     assert blocking_analysis.calls == 1
+
+
+# ---------- 신청 기간 ----------
+
+
+def test_get_returns_backend_period_and_priority_example_unchanged(make_client):
+    # Backend 테스트(storesOptionalPriority…)의 응답 예시와 키·타입까지 같아야 한다.
+    expected = load_fixture("document_analysis_result_period_priority.json")
+    requirements = [Requirement.model_validate(item) for item in expected["requirements"]]
+    period = ApplicationPeriod(start=date(2026, 12, 1), end=date(2026, 12, 10), text="12월 모집")
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(
+            requirements_complete=True, requirements=requirements, application_period=period
+        )
+    )
+    analysis_id = post_analysis(client, request_body(scholarshipVersion=1))
+    wait_done(client, analysis_id)
+
+    expected["analysisId"] = analysis_id
+    result = get_analysis(client, analysis_id)
+    assert_same_json(result, expected)
+    assert set(result) == RESULT_KEYS
+
+
+def test_get_returns_period_text_with_null_dates_when_no_date_was_read(make_client):
+    period = ApplicationPeriod(text="예산 소진 시까지 수시 접수")
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(
+            requirements_complete=False, requirements=[], application_period=period
+        )
+    )
+    analysis_id = post_analysis(client)
+    wait_done(client, analysis_id)
+
+    assert_same_json(
+        get_analysis(client, analysis_id),
+        {
+            **empty_completed(analysis_id),
+            "applicationPeriodText": "예산 소진 시까지 수시 접수",
+        },
+    )
+
+
+def test_get_after_100_seconds_has_no_period_even_if_the_late_result_had_one(make_client, clock):
+    period = ApplicationPeriod(start=date(2026, 12, 1), end=date(2026, 12, 10), text="12월 모집")
+    analysis = BlockingAnalysis(
+        output=AnalysisOutput(
+            requirements_complete=True, requirements=[], application_period=period
+        )
+    )
+    client = make_client(analyze=analysis, clock=clock)
+    try:
+        analysis_id = post_analysis(client)
+        assert analysis.started.wait(WAIT_SECONDS)
+
+        clock.advance(ANALYSIS_DEADLINE_SECONDS)
+        analysis.release.set()
+        wait_done(client, analysis_id)
+
+        assert_same_json(get_analysis(client, analysis_id), empty_completed(analysis_id))
+    finally:
+        analysis.release.set()
+
+
+def test_period_that_breaks_the_contract_is_sent_as_null_and_get_is_still_200(make_client):
+    # 시작이 마감보다 늦다. Backend도 둘 다 버리는 값이라 날짜는 보내지 않고 원문만 보낸다.
+    period = ApplicationPeriod(start=date(2026, 12, 10), end=date(2026, 12, 1), text="12월 모집")
+    client = make_client(
+        analyze=lambda request: AnalysisOutput(
+            requirements_complete=True, requirements=[], application_period=period
+        )
+    )
+    analysis_id = post_analysis(client)
+    wait_done(client, analysis_id)
+
+    result = get_analysis(client, analysis_id)
+    assert result["processingStatus"] == "COMPLETED"
+    assert result["requirementsComplete"] is True
+    assert (result["applicationStartAt"], result["applicationEndAt"]) == (None, None)
+    assert result["applicationPeriodText"] == "12월 모집"

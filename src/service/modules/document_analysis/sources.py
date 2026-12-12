@@ -15,6 +15,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -23,6 +24,7 @@ from botocore.exceptions import ClientError
 
 from src.service.modules.document.parser import DocumentParser
 from src.service.modules.document.repository import StorageNotConfiguredError
+from src.service.modules.document_analysis.period import parse_published_date
 from src.service.modules.document_analysis.schemas import DocumentAnalysisRequest
 
 logger = logging.getLogger(__name__)
@@ -111,6 +113,9 @@ class AnalysisInput:
     skipped: tuple[SkippedDocument, ...]
     # 입력을 읽기 시작한 시각(SourceLoader의 clock 기준). 조건 추출이 남은 시간을 셀 때 쓴다.
     started_at: float
+    # 게시일과 제목. 신청 기간의 연도를 정할 때만 쓴다. 요청에 없거나 형식이 틀리면 None
+    published_date: date | None = None
+    title: str | None = None
 
 
 class ObjectStore(Protocol):
@@ -188,12 +193,23 @@ class SourceLoader:
             sum(source.char_count for source in sources),
             self._clock() - started,
         )
+        published_date = parse_published_date(request.published_date)
+        if request.published_date is not None and published_date is None:
+            # 게시일은 참고 값이다. 형식이 틀려도 분석은 계속하고 게시일 없이 연도를 정한다.
+            logger.warning(
+                "publishedDate 형식 오류: 게시일 없이 진행 scholarshipId=%s version=%s",
+                request.scholarship_id,
+                request.scholarship_version,
+            )
+        title = request.title.strip() if request.title is not None else ""
         return AnalysisInput(
             scholarship_id=request.scholarship_id,
             scholarship_version=request.scholarship_version,
             sources=tuple(sources),
             skipped=tuple(skipped),
             started_at=started,
+            published_date=published_date,
+            title=title or None,
         )
 
     def _load_attachment(

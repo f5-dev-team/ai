@@ -6,6 +6,8 @@
 import logging
 import re
 import threading
+from datetime import date, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +19,7 @@ from src.service.modules.document_analysis.jobs import (
     MAX_REJECTION_LOG_LINES,
     AnalysisJobs,
 )
+from src.service.modules.document_analysis.period import ApplicationPeriod
 from src.service.modules.document_analysis.schemas import (
     ANALYSIS_ID_PATTERN,
     AnalysisDocument,
@@ -577,3 +580,182 @@ def test_result_discarded_at_deadline_is_not_logged_as_rejected(make_jobs, clock
         assert REJECTION_LOG not in caplog.text
     finally:
         analysis.release.set()
+
+
+# ---------- 신청 기간: COMPLETED로 끝난 작업에만 저장한다 ----------
+
+PERIOD = ApplicationPeriod(start=date(2026, 12, 1), end=date(2026, 12, 10), text="12. 1. ~ 12. 10.")
+PERIOD_LOGGER = "src.service.modules.document_analysis.jobs"
+
+
+def period_of(job) -> tuple[str | None, str | None, str | None]:
+    return (job.application_start_at, job.application_end_at, job.application_period_text)
+
+
+def output_with(period: object) -> AnalysisOutput:
+    return AnalysisOutput(
+        requirements_complete=True, requirements=[one_requirement()], application_period=period
+    )
+
+
+def run_to_end(make_jobs, analyze):
+    jobs = make_jobs(analyze)
+    analysis_id = jobs.submit(make_request())
+    wait_done(jobs, analysis_id)
+    return analysis_id, jobs.get(analysis_id)
+
+
+@pytest.mark.parametrize(
+    ("period", "expected"),
+    [
+        pytest.param(PERIOD, ("2026-12-01", "2026-12-10", "12. 1. ~ 12. 10."), id="시작과 마감"),
+        pytest.param(
+            ApplicationPeriod(end=date(2026, 12, 10), text="12. 10.까지"),
+            (None, "2026-12-10", "12. 10.까지"),
+            id="마감만",
+        ),
+        pytest.param(
+            ApplicationPeriod(start=date(2026, 12, 1), text="12. 1.부터"),
+            ("2026-12-01", None, "12. 1.부터"),
+            id="시작만",
+        ),
+        pytest.param(
+            ApplicationPeriod(text="예산 소진 시까지"),
+            (None, None, "예산 소진 시까지"),
+            id="원문만",
+        ),
+        pytest.param(ApplicationPeriod(), (None, None, None), id="빈 기간"),
+        pytest.param(None, (None, None, None), id="기간 없음"),
+    ],
+)
+def test_period_is_stored_as_iso_dates_on_completion(make_jobs, period, expected):
+    _, job = run_to_end(make_jobs, lambda request: output_with(period))
+
+    assert job.status is ProcessingStatus.COMPLETED
+    assert period_of(job) == expected
+    # 신청 기간이 있든 없든 조건 쪽 결과는 그대로다.
+    assert job.requirements_complete is True
+    assert job.requirements == [one_requirement()]
+
+
+def test_running_job_has_no_period_yet(make_jobs, blocking_analysis):
+    jobs = make_jobs(blocking_analysis)
+
+    analysis_id = jobs.submit(make_request())
+    assert blocking_analysis.started.wait(WAIT_SECONDS)
+
+    assert period_of(jobs.get(analysis_id)) == (None, None, None)
+
+
+def test_failed_job_has_no_period(make_jobs):
+    _, job = run_to_end(make_jobs, raise_error)
+
+    assert job.status is ProcessingStatus.FAILED
+    assert period_of(job) == (None, None, None)
+
+
+def test_period_of_a_result_that_arrived_after_the_deadline_is_discarded(make_jobs, clock):
+    analysis = BlockingAnalysis(output=output_with(PERIOD))
+    jobs = make_jobs(analysis)
+    try:
+        analysis_id = jobs.submit(make_request())
+        assert analysis.started.wait(WAIT_SECONDS)
+
+        clock.advance(ANALYSIS_DEADLINE_SECONDS)
+        analysis.release.set()
+        wait_done(jobs, analysis_id)
+
+        job = jobs.get(analysis_id)
+        assert_empty_completed(job)
+        assert period_of(job) == (None, None, None)
+    finally:
+        analysis.release.set()
+
+
+@pytest.mark.parametrize(
+    ("period", "expected", "reason"),
+    [
+        pytest.param(
+            ApplicationPeriod(
+                start=date(2026, 12, 10), end=date(2026, 12, 1), text="거꾸로 적힌 기간"
+            ),
+            (None, None, "거꾸로 적힌 기간"),
+            "period_order",
+            id="시작이 마감보다 늦음",
+        ),
+        pytest.param(
+            ApplicationPeriod(
+                start=datetime(2026, 12, 1, 9, 0), end=date(2026, 12, 10), text="기간"
+            ),
+            (None, "2026-12-10", "기간"),
+            "type:application_start_at",
+            id="시각이 붙은 시작",
+        ),
+        pytest.param(
+            ApplicationPeriod(end=date(2026, 12, 10), text=20261210),
+            (None, "2026-12-10", None),
+            "type:application_period_text",
+            id="문자열이 아닌 원문",
+        ),
+        pytest.param(
+            ApplicationPeriod(end=date(2026, 12, 10), text="   "),
+            (None, "2026-12-10", None),
+            "blank:application_period_text",
+            id="공백뿐인 원문",
+        ),
+    ],
+)
+def test_period_value_that_breaks_the_contract_is_cleared_and_nothing_else_changes(
+    make_jobs, caplog, period, expected, reason
+):
+    with caplog.at_level(logging.DEBUG, logger=PERIOD_LOGGER):
+        analysis_id, job = run_to_end(make_jobs, lambda request: output_with(period))
+
+    assert job.status is ProcessingStatus.COMPLETED
+    assert period_of(job) == expected
+    assert job.requirements_complete is True
+    assert job.requirements == [one_requirement()]
+    assert f"계약 위반 신청 기간 값 비움 analysisId={analysis_id} reasons={reason}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param(output_with("12월 모집"), id="문자열"),
+        pytest.param(output_with({"start": "2026-12-01"}), id="dict"),
+        pytest.param(
+            SimpleNamespace(requirements_complete=True, requirements=[one_requirement()]),
+            id="신청 기간 속성이 없는 결과",
+        ),
+    ],
+)
+def test_period_of_an_unexpected_shape_is_dropped_without_failing_the_job(make_jobs, output):
+    _, job = run_to_end(make_jobs, lambda request: output)
+
+    assert job.status is ProcessingStatus.COMPLETED
+    assert period_of(job) == (None, None, None)
+    assert job.requirements == [one_requirement()]
+
+
+def test_period_text_is_never_logged(make_jobs, caplog):
+    period = ApplicationPeriod(start=date(2026, 12, 1), end=date(2026, 12, 10), text=SECRET_TEXT)
+
+    with caplog.at_level(logging.DEBUG):
+        analysis_id, job = run_to_end(make_jobs, lambda request: output_with(period))
+
+    assert period_of(job) == ("2026-12-01", "2026-12-10", SECRET_TEXT)
+    assert f"analysisId={analysis_id} status=COMPLETED" in caplog.text
+    assert "period=dates" in caplog.text
+    assert SECRET_TEXT not in caplog.text
+    assert "2026-12-10" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("period", "kind"),
+    [(PERIOD, "dates"), (ApplicationPeriod(text="예산 소진 시까지"), "text"), (None, "none")],
+)
+def test_completion_log_says_what_kind_of_period_was_stored(make_jobs, caplog, period, kind):
+    with caplog.at_level(logging.INFO, logger=PERIOD_LOGGER):
+        run_to_end(make_jobs, lambda request: output_with(period))
+
+    assert f"period={kind}" in caplog.text
