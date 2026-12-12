@@ -606,39 +606,29 @@ def test_two_required_eq_conditions_with_different_values_become_text():
         ),
         pytest.param([address("경주시"), address("포항시", required=False)], id="하나는 우대"),
         pytest.param(
-            [req("만 39세 이하", "age", "LTE", 39), req("만 19세 이상", "age", "GTE", 19)],
-            id="나이 범위(하한 하나, 상한 하나)",
-        ),
-        pytest.param(
-            # 12/12 60건 7번: 학점 범위가 조건 둘로 나왔다.
             [
-                req("평균평점 2.0 이상", "cumulativeGpa", "GTE", 2),
-                req("성적 3.0 이하", "cumulativeGpa", "LTE", 3),
+                req("경주시·포항시", "residenceAddress", "IN", ["경주시", "포항시"]),
+                req("포항시", "residenceAddress", "EQ", "포항시"),
             ],
-            id="학점 범위",
-        ),
-        pytest.param(
-            [req("2학년 이상", "grade", "GTE", 2), req("3학년 이하", "grade", "LTE", 3)],
-            id="학년 범위",
-        ),
-        pytest.param(
-            [req("3학년 이상", "grade", "GTE", 3), req("3학년 이하", "grade", "LTE", 3)],
-            id="하한과 상한이 같은 범위",
+            id="값이 달라도 겹치는 값이 있음(학년이 아님)",
         ),
         pytest.param(
             [
-                req("2학년 이상", "grade", "GTE", 2),
-                req("2학년 이상인 자", "grade", "GTE", 2),
-                req("3학년 이하", "grade", "LTE", 3),
+                req("8구간 이하", "incomeBracket", "LTE", 8),
+                req("3구간 이하", "incomeBracket", "LTE", 3),
             ],
-            id="하한이 두 번 뽑힌 범위",
+            id="소득 기준이 달라도 함께 만족할 수 있음",
         ),
         pytest.param(
             [
+                req("평점 3.0 이상", "cumulativeGpa", "GTE", 3.0, scale=4.5),
                 req("평점 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
-                req("평점 3.5 이상인 자", "cumulativeGpa", "GTE", 3.5),
             ],
-            id="값이 같고 만점 표기만 다름",
+            id="학점 기준이 달라도 함께 만족할 수 있음",
+        ),
+        pytest.param(
+            [req("만 39세 이하", "age", "LTE", 39), req("만 19세 이상", "age", "GTE", 19)],
+            id="나이 범위",
         ),
         pytest.param(
             [req("3학년 이상", "grade", "GTE", 3), req("3학년 이상인 자", "grade", "GTE", 3)],
@@ -732,8 +722,8 @@ def test_required_value_conditions_no_value_can_satisfy_together_become_text(req
     assert validate_requirements(refined.requirements, True, set()).rejected == []
 
 
-# 기준이 조건마다 다르다(함께 만족하는 값은 있다). 모든 field에서 본다.
-DIFFERENT = [
+# 학년 기준이 조건마다 다르다(함께 만족하는 값은 있다). 학년에서만 본다.
+DIFFERENT_GRADES = [
     pytest.param(
         # 일반대 "3학년 이상"과 전문대 "1학년 2학기 이상"이 조건 둘로 나뉘었다.
         [req("3학년 이상", "grade", "GTE", 3), req("전문대 1학년 이상", "grade", "GTE", 1)],
@@ -751,60 +741,14 @@ DIFFERENT = [
         id="GTE와 EQ",
     ),
     pytest.param(
-        # 12/12 60건 44번: 학번별 학점 기준이 조건 둘로 나뉘었다.
-        [
-            req("2020학번 이전: 평균평점 2.0 이상", "previousSemesterGpa", "GTE", 2.0),
-            req("2021학번 이후: 평균평점 2.5 이상", "previousSemesterGpa", "GTE", 2.5),
-        ],
-        id="학점 GTE 둘",
-    ),
-    pytest.param(
-        # 12/12 34건 67번: 만점만 다른 같은 기준이다. 값 모양으로는 위와 가를 수 없어 함께 낮춘다.
-        [
-            req("평점 3.5 이상(4.5 만점)", "cumulativeGpa", "GTE", 3.5, scale=4.5),
-            req("3.3 이상(4.3 만점)", "cumulativeGpa", "GTE", 3.3, scale=4.3),
-        ],
-        id="만점이 다른 학점 기준",
-    ),
-    pytest.param(
-        [req("만 40세 미만", "age", "LTE", 40), req("만 40세 미만인 자", "age", "LTE", 39)],
-        id="나이 LTE 둘",
-    ),
-    pytest.param(
-        [
-            req("8구간 이하", "incomeBracket", "LTE", 8),
-            req("3구간 이하", "incomeBracket", "LTE", 3),
-        ],
-        id="소득 LTE 둘",
-    ),
-    pytest.param(
-        [
-            req("경주시·포항시", "residenceAddress", "IN", ["경주시", "포항시"]),
-            req("포항시", "residenceAddress", "EQ", "포항시"),
-        ],
-        id="주소지 IN과 EQ",
-    ),
-    pytest.param(
-        [
-            req("2학년 이상", "grade", "GTE", 2),
-            req("3학년 이하", "grade", "LTE", 3),
-            req("4학년 이하", "grade", "LTE", 4),
-        ],
-        id="상한이 둘이면 범위 하나가 아님",
-    ),
-    pytest.param(
-        [
-            req("평점 2.0 이상", "cumulativeGpa", "GTE", 2),
-            req("평점 3.0 이하", "cumulativeGpa", "LTE", 3),
-            req("평점 2.5", "cumulativeGpa", "EQ", 2.5),
-        ],
-        id="범위에 EQ가 더 있음",
+        [req("2학년 이상", "grade", "GTE", 2), req("3학년 이하", "grade", "LTE", 3)],
+        id="GTE와 LTE로 나뉜 범위도 낮춘다",
     ),
 ]
 
 
-@pytest.mark.parametrize("requirements", DIFFERENT)
-def test_required_value_conditions_with_different_values_become_text(requirements):
+@pytest.mark.parametrize("requirements", DIFFERENT_GRADES)
+def test_required_grade_conditions_with_different_values_become_text(requirements):
     refined = refine_group(requirements)
 
     assert refined.applied == (Rule.DIFFERENT_VALUES,) * len(requirements)

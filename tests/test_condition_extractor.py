@@ -990,17 +990,17 @@ def test_conditions_that_differ_only_by_a_qualifier_in_the_quote_are_both_kept(f
             2,
             id="구조 같음, 인용문 다름",
         ),
-        # 값·operator가 다른 경우는 우대 조건으로 본다. 필수면 공고 단위 후처리(refine_group)가
-        # 둘 다 TEXT로 낮춰서 아래 "공고 단위 후처리는 중복 제거보다 먼저 한다" 테스트로 간다.
+        # 값·operator가 다른 경우는 공고 단위 후처리(refine_group)가 건드리지 않는 조건으로 본다.
+        # 학년은 값이 다르면 둘 다 TEXT가 되어 아래 "후처리가 낮춘 조건" 테스트로 간다.
         pytest.param(
-            cond("3학년 이상", "grade", "GTE", 3, required=False),
-            cond("3학년 이상", "grade", "GTE", 4, required=False),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.0, scale=4.5),
             2,
             id="값 다름",
         ),
         pytest.param(
-            cond("3학년 이상", "grade", "GTE", 3, required=False),
-            cond("3학년 이상", "grade", "EQ", 3, required=False),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "EQ", 3.5, scale=4.5),
             2,
             id="operator 다름",
         ),
@@ -1017,6 +1017,7 @@ def test_conditions_that_differ_only_by_a_qualifier_in_the_quote_are_both_kept(f
             id="gpaScale 다름",
         ),
         pytest.param(
+            # 필수면 함께 만족할 수 없는 값이라 후처리가 둘 다 TEXT로 낮춘다. 우대로 둔다.
             cond("3학년 이상", "incomeBracket", "EQ", 3, required=False),
             cond("3학년 이상", "incomeBracket", "EQ", "3", required=False),
             2,
