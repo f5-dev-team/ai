@@ -5,8 +5,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from src.service.api.condition_analyses import router as condition_analyses_router
 from src.service.api.document_analyses import router as document_analyses_router
 from src.service.api.health import router as health_router
+from src.service.modules.condition_analysis.service import ConditionAnalyzeFn, ConditionAnalyzer
 from src.service.modules.document_analysis.analyzer import (
     AnalyzeFn,
     analyze_placeholder,
@@ -18,8 +20,13 @@ from src.service.modules.document_analysis.jobs import AnalysisJobs
 def create_app(
     analyze: AnalyzeFn = analyze_placeholder,
     clock: Callable[[], float] = time.monotonic,
+    condition_analyze: ConditionAnalyzeFn | None = None,
 ) -> FastAPI:
-    """앱을 만든다. 테스트에서는 분석 함수와 시계를 바꿔 넣을 수 있다."""
+    """앱을 만든다. 테스트에서는 분석 함수와 시계를 바꿔 넣을 수 있다.
+
+    condition_analyze를 주지 않으면 색인이 없는 분석기를 쓴다. 모든 condition-analyses 요청이
+    404로 끝나고, Backend는 그 조건을 의견 없이 확인 필요로 둔다.
+    """
     # uvicorn은 앱 로거를 설정하지 않으므로, 설정이 없을 때만 INFO 이상을 출력하게 한다.
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -40,8 +47,11 @@ def create_app(
         lifespan=lifespan,
     )
 
+    # 조건 분석기는 시작·종료 때 할 일이 없어 lifespan 밖에서 넣는다.
+    app.state.condition_analyzer = condition_analyze or ConditionAnalyzer()
     app.include_router(health_router)
     app.include_router(document_analyses_router)
+    app.include_router(condition_analyses_router)
     return app
 
 
