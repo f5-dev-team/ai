@@ -17,6 +17,7 @@ from src.service.modules.condition_analysis.retrieval import Passage, select_pas
 from src.service.modules.condition_analysis.schemas import ConditionInput
 from src.service.modules.document_analysis.sources import normalize_whitespace
 from tests.condition_fakes import FakeEmbedder
+from tests.fakes import FakeClock
 from tests.source_fakes import body_source
 
 SECRET_TEXT = "로그에나오면안되는조건설명"
@@ -341,6 +342,75 @@ def test_no_conditions_no_calls():
 
     assert select_passages(source, "1001", 2, []) == {}
     assert source.searches == []
+
+
+# ---------- 검색에 주는 시간 ----------
+
+
+class SlowChunks(FakeSource):
+    """chunk를 꺼내는 데 시간이 걸리는 색인(색인 적재가 잠금을 잡고 있을 때). 시계만 넘긴다."""
+
+    def __init__(self, chunks: list[Chunk], clock: FakeClock, seconds: float) -> None:
+        super().__init__(chunks)
+        self._clock = clock
+        self._seconds = seconds
+
+    def chunks(self, scholarship_id: str, scholarship_version: int) -> list[Chunk]:
+        self._clock.advance(self._seconds)
+        return super().chunks(scholarship_id, scholarship_version)
+
+
+def test_time_left_is_measured_after_the_chunks_are_read():
+    # 검색 제한 시간을 chunk를 꺼내기 전에 정해 두면, 꺼내는 데 쓴 시간만큼 요청 마감을 넘긴다.
+    clock = FakeClock()
+    deadline = clock() + 3.0
+    source = SlowChunks(CHUNKS, clock, seconds=1.8)
+
+    select_passages(
+        source,
+        "1001",
+        2,
+        [condition(quote="학과장이 추천한 자")],
+        search_timeout=2.5,
+        time_left=lambda: deadline - clock(),
+    )
+
+    [(_, _, timeout)] = source.searches
+    assert timeout == pytest.approx(1.2)
+
+
+def test_search_keeps_its_own_limit_when_more_time_is_left():
+    source = FakeSource(CHUNKS)
+
+    select_passages(
+        source, "1001", 2, [condition(quote="휴학생")], search_timeout=2.5, time_left=lambda: 6.0
+    )
+
+    assert [timeout for _, _, timeout in source.searches] == [2.5]
+
+
+@pytest.mark.parametrize("left", [0.0, -1.5])
+def test_no_search_when_no_time_is_left_but_the_quote_passage_stays(caplog, left):
+    caplog.set_level(logging.INFO)
+    source = FakeSource(CHUNKS, nearest=[CHUNKS[4]])
+
+    found = select_passages(
+        source,
+        "1001",
+        2,
+        [condition(quote="학과장이 추천한 자", description=SECRET_TEXT)],
+        search_timeout=2.5,
+        time_left=lambda: left,
+    )
+
+    assert source.searches == []
+    assert [passage.orders for passage in found["1"]] == [(1,)]
+    [record] = [r for r in caplog.records if r.name == retrieval.__name__]
+    assert record.levelno == logging.WARNING
+    assert "조건 검색 건너뜀(남은 시간 없음) scholarshipId=1001 version=2 conditions=1" in (
+        record.getMessage()
+    )
+    assert SECRET_TEXT not in record.getMessage()
 
 
 # ---------- 실제 색인과 함께 ----------

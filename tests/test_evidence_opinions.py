@@ -611,6 +611,39 @@ def test_time_spent_checking_the_index_is_taken_from_the_request_budget(
     assert [call.timeout for call in llm.calls] == [1.5, 1.5]
 
 
+class SlowSource:
+    """chunk를 꺼내는 데 시간이 걸리는 색인. 시계만 넘긴다."""
+
+    def __init__(self, index: ChromaIndex, clock: FakeClock, seconds: float) -> None:
+        self._index = index
+        self._clock = clock
+        self._seconds = seconds
+
+    def chunks(self, scholarship_id: str, scholarship_version: int):
+        self._clock.advance(self._seconds)
+        return self._index.chunks(scholarship_id, scholarship_version)
+
+    def search(self, *args, **kwargs):
+        return self._index.search(*args, **kwargs)
+
+
+def test_time_spent_reading_the_chunks_is_also_taken_from_the_search_time(index, embedder):
+    # 색인 확인에 5초, chunk를 꺼내는 데 2초를 썼다. 검색(임베딩)과 LLM에는 남은 1초만 준다.
+    clock = FakeClock()
+    llm = good_llm()
+    opinions = EvidenceOpinions(
+        SlowSource(index, clock, 2.0), llm, clock=clock, today=lambda: TODAY
+    )
+    try:
+        response = ask(SlowIndex(index, clock, 5.0), opinions, clock, make_request())
+    finally:
+        opinions.shutdown()
+
+    assert len(response.results) == 2
+    assert embedder.timeouts == [1.0]
+    assert [call.timeout for call in llm.calls] == [1.0, 1.0]
+
+
 def test_search_gets_its_own_limit_when_plenty_of_time_is_left(index, make_opinions, embedder):
     clock = FakeClock()
     opinions = make_opinions(good_llm(), clock=clock)

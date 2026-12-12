@@ -15,7 +15,7 @@
 """
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -73,8 +73,14 @@ def select_passages(
     scholarship_version: int,
     conditions: Sequence[ConditionInput],
     search_timeout: float | None = None,
+    time_left: Callable[[], float] | None = None,
 ) -> dict[str, list[Passage]]:
-    """조건마다 보여 줄 조각. 조각을 하나도 찾지 못한 조건은 빈 목록이다."""
+    """조건마다 보여 줄 조각. 조각을 하나도 찾지 못한 조건은 빈 목록이다.
+
+    search_timeout은 벡터 검색(임베딩)의 제한 시간이다. time_left를 주면 검색 직전에 불러서,
+    요청에 남은 시간이 그보다 짧으면 남은 시간만 준다. chunk를 꺼내는 데 쓴 시간이 여기서 빠진다.
+    남은 시간이 없으면 검색하지 않고 인용문이 든 조각만 돌려준다.
+    """
     if not conditions:
         return {}
     chunks = source.chunks(scholarship_id, scholarship_version)
@@ -83,7 +89,19 @@ def select_passages(
         condition.condition_id: _quote_passages(chunks, normalized, condition.source_quote)
         for condition in conditions
     }
-    nearest = _search(source, scholarship_id, scholarship_version, conditions, search_timeout)
+    nearest: dict[str, list[Chunk]] = {}
+    if time_left is not None:
+        left = time_left()
+        search_timeout = left if search_timeout is None else min(search_timeout, left)
+    if search_timeout is not None and search_timeout <= 0:
+        logger.warning(
+            "조건 검색 건너뜀(남은 시간 없음) scholarshipId=%s version=%s conditions=%d",
+            scholarship_id,
+            scholarship_version,
+            len(conditions),
+        )
+    else:
+        nearest = _search(source, scholarship_id, scholarship_version, conditions, search_timeout)
     return {
         condition.condition_id: _merge(
             quoted[condition.condition_id], nearest.get(condition.condition_id, [])

@@ -272,8 +272,9 @@ class EvidenceOpinions:
                 request.scholarship_id,
                 request.scholarship_version,
                 [condition for condition, _ in waiting],
-                # 검색(임베딩 전체)에는 요청의 남은 시간까지만 준다.
-                search_timeout=max(min(SEARCH_TIMEOUT_SECONDS, deadline - self._clock()), 0.1),
+                search_timeout=SEARCH_TIMEOUT_SECONDS,
+                # 검색(임베딩 전체)에는 요청의 남은 시간까지만 준다. 조각을 꺼낸 뒤에 다시 잰다.
+                time_left=lambda: deadline - self._clock(),
             )
             futures: dict[Future[_Outcome], ConditionInput] = {}
             for condition, key in waiting:
