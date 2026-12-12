@@ -55,6 +55,7 @@ from src.service.modules.document_analysis.period_label import has_application_l
 from src.service.modules.document_analysis.postprocess import refine as refine_requirement
 from src.service.modules.document_analysis.postprocess import refine_group
 from src.service.modules.document_analysis.priority import is_exclusion, with_priority
+from src.service.modules.document_analysis.quote_tail import QuoteTails
 from src.service.modules.document_analysis.quotes import (
     SourceIndex,
     has_broken_decimal,
@@ -74,7 +75,7 @@ from src.service.modules.document_analysis.sources import (
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v5"
+PROMPT_VERSION = "v6"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "condition_extraction.md"
 SCHEMA_NAME = "scholarship_conditions"
 # LLM 출력에서 신청 기간 구절을 담는 키. 응답 계약의 키가 아니라 LLM과 주고받는 이름이다.
@@ -247,11 +248,14 @@ class ConditionExtractor:
         indexes = {id(source): SourceIndex(source) for source in analysis_input.sources}
         # 제외 제목 찾기(출처마다 하나). 항목 나누기는 조건이 처음 나올 때 한 번만 한다.
         titles = {id(source): ExclusionTitles(source) for source in analysis_input.sources}
+        # 인용문 바로 뒤의 글 찾기(출처마다 하나). 국적 조건이 나올 때만 쓴다.
+        tails = {id(source): QuoteTails(source) for source in analysis_input.sources}
 
         def run(unit: ExtractionUnit) -> _UnitResult:
             index = indexes.get(id(unit.source)) or SourceIndex(unit.source)
             unit_titles = titles.get(id(unit.source)) or ExclusionTitles(unit.source)
-            return self._run_unit(unit, index, unit_titles, system_prompt, started_at)
+            unit_tails = tails.get(id(unit.source)) or QuoteTails(unit.source)
+            return self._run_unit(unit, index, unit_titles, unit_tails, system_prompt, started_at)
 
         results: list[_UnitResult] = []
         if units:
@@ -344,6 +348,7 @@ class ConditionExtractor:
         unit: ExtractionUnit,
         index: SourceIndex,
         titles: ExclusionTitles,
+        tails: QuoteTails,
         system_prompt: str,
         started_at: float,
     ) -> _UnitResult:
@@ -397,8 +402,14 @@ class ConditionExtractor:
                 requirement = converted.requirement
                 if self._refine:
                     # 인용문이 "선발제외대상" 같은 제목 아래의 항목이면 그 제목을 함께 넘긴다.
+                    # 국적 조건이면 인용문이 원문에서 놓인 자리 바로 뒤의 글도 넘긴다(잘린 단서).
+                    quote = requirement.source_quote or ""
                     refined = refine_requirement(
-                        requirement, exclusion_title=titles.find(requirement.source_quote or "")
+                        requirement,
+                        exclusion_title=titles.find(quote),
+                        quote_tails=tails.find(quote)
+                        if requirement.field == NATIONALITY_FIELD
+                        else (),
                     )
                     result.refined.update(refined.rules)
                     if refined.requirement is None:

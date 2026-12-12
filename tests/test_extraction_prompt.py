@@ -223,11 +223,11 @@ def test_prompt_keeps_grade_and_gpa_as_value_conditions_next_to_other_qualificat
     assert "`previousSemesterGpa` / `GTE` / 3.5" in section
 
 
-# ---------- v5: 국적 ----------
+# ---------- v5·v6: 국적 ----------
 
 
-def test_prompt_version_is_v5():
-    assert PROMPT_VERSION == "v5"
+def test_prompt_version_is_v6():
+    assert PROMPT_VERSION == "v6"
 
 
 def test_prompt_counts_the_field_names_it_lists():
@@ -236,10 +236,9 @@ def test_prompt_counts_the_field_names_it_lists():
 
 def test_prompt_writes_nationality_only_as_eq_with_the_two_values():
     # Backend(ScholarshipConditionRules)는 nationalityType을 EQ와 두 값으로만 받는다.
-    section = _section("field와 값")
     nationality = _subsection("국적")
 
-    assert "`nationalityType`에는 `EQ`만 쓴다" in section
+    assert '연산자는 `EQ`, 값은 `"KOREAN"`과 `"FOREIGNER"` 둘뿐이다' in nationality
     assert "`IN`, `TEXT`, 다른 값은 쓰지 않는다" in nationality
     assert '`EQ` `"KOREAN"`' in nationality
     assert '`EQ` `"FOREIGNER"`' in nationality
@@ -253,8 +252,9 @@ def test_prompt_sends_unclear_nationality_to_other_text():
     for phrase in ("복수국적", "재외국민", "영주권자", "모두 대상", "특정 나라"):
         assert phrase in nationality
     assert "`other` + `TEXT`" in nationality
-    # 값으로 옮기지 않는 경우의 "해당 field + TEXT"가 국적에는 해당하지 않는다고 적는다.
-    assert "`nationalityType`은 `TEXT`로 쓸 수 없으므로" in _section("값으로 옮기지 않는 경우")
+    # 값으로 옮기지 않는 경우의 "해당 field + TEXT"가 국적에는 해당하지 않는다고 국적 절에 적는다.
+    assert '"값으로 옮기지 않는 경우"와 "우대·가점 항목"보다 앞선다' in nationality
+    assert "`nationalityType`은 `TEXT`로 쓸 수 없으므로" in nationality
 
 
 def test_prompt_does_not_turn_an_exclusion_of_foreigners_into_korean():
@@ -286,10 +286,47 @@ def test_prompt_does_not_make_nationality_from_the_title_alone():
 
 def test_prompt_writes_a_nationality_preference_as_an_optional_value_condition():
     # 국적 우대는 nationalityType + EQ + required false(12/13 Backend와 정한 형식).
-    assert "`EQ` + 값 + `required: false`" in _subsection("국적")
-    preference = _section("우대·가점 항목")
-    assert "예외는 국적 우대 하나다" in preference
-    assert '`nationalityType` / `EQ` / `"FOREIGNER"` / `required: false`' in preference
+    nationality = _subsection("국적")
+
+    assert "`EQ` + 값 + `required: false`" in nationality
+    assert "우대 항목 가운데 국적만 값 조건으로 쓴다" in nationality
+    # 후처리는 인용문에 우대 표지가 없는 국적 우대를 값 조건으로 두지 않는다.
+    assert "`sourceQuote`에 우대라는 말이 들어 있어야 한다" in nationality
+
+
+def test_prompt_keeps_the_note_attached_to_nationality_in_the_quote():
+    # v5(12/13 실제 실행): "국적 부분만 인용"이라고 적었더니 모델이 "(복수국적자 지원 가능)"을
+    # 잘라 내고 EQ로 냈다. 단서가 인용문에 있어야 후처리가 볼 수 있다.
+    nationality = _subsection("국적")
+
+    assert "**거기에 붙은 단서**" in nationality
+    assert "단서를 잘라 내지 않는다: `대한민국 국적 보유자(복수국적자 지원 가능)`" in nationality
+    assert "국적을 말하는 부분만 넣는다" not in load_prompt()
+
+
+def test_prompt_uses_foreigner_only_for_foreign_students():
+    # 사업 이름의 "외국인"(해외 기관이 본 외국인)을 FOREIGNER로 내면 한국 학생이 전원 부적격이 된다.
+    nationality = _subsection("국적")
+
+    assert '외국인 유학생만 지원할 수 있다 → `EQ` `"FOREIGNER"`' in nationality
+
+
+def test_prompt_outside_the_nationality_section_changes_only_what_it_must():
+    # v5는 국적 절 밖(학적 예시, 연산자 문장, 우대 절)에도 문구를 넣었고, 실제 실행에서 국적이 아닌
+    # 조건이 달라졌다. v6는 그 문구를 v4로 되돌렸다. 절 밖에 남는 것은 field 표의 한 줄과
+    # 주소지 절에서 국적 절을 가리키는 한 문장이다.
+    prompt = load_prompt()
+    outside = prompt.replace(_subsection("국적"), "")
+
+    assert outside != prompt
+    assert outside.count("nationalityType") == 1
+    assert "| `nationalityType` | 지원자 본인의 국적 구분 |" in outside
+    assert '국적 조건은 아래 "국적"을 따른다' in outside
+    for phrase in ("KOREAN", "FOREIGNER", "국적 우대", "외국인만 지원할 수 있으므로"):
+        assert phrase not in outside.replace(
+            '`"KOREAN"`(내국인), `"FOREIGNER"`(외국인). `EQ`만 쓴다. 아래 "국적" 참고', ""
+        )
+    assert "학적·나이·학점은 조건을 따로 낸다" not in prompt
 
 
 # ---------- v4: 신청 기간 구절 ----------

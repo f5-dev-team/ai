@@ -7,6 +7,9 @@ Backend(ScholarshipConditionRules.java:22-25, f02be72)는 nationalityType을 EQ 
 
 경로마다 사례를 하나 이상 둔다: LLM 출력, 조건 하나 후처리(제외·우대·절차·끊긴 "또는"·제외 제목),
 공고 단위 규칙(A1), 첨부 병합, 중복 제거. 추출기 전체를 가짜 LLM으로 돌린다. 네트워크 없음.
+
+7번은 12/13 실제 실행(프롬프트 v5)에서 나온 틀린 EQ의 모양이다. 모델이 프롬프트를 어겨도 코드가
+막는지 본다. 문장은 공고 원문을 그대로 옮기지 않고 고쳐 썼다.
 """
 
 import itertools
@@ -73,7 +76,8 @@ def nat(quote: str, operator: str = "EQ", expected: object = "KOREAN", **options
 
 BODY = (
     "지원 자격: 대한민국 국적자로서 3학년 이상인 자. 대한민국 국적자(4.5 만점 기준). "
-    "재학 중인 외국인 유학생. 대한민국 국적 보유자(복수국적자 지원 가능)."
+    "재학 중인 외국인 유학생. 대한민국 국적 보유자(복수국적자 지원 가능). "
+    "선발 기준: 외국인 유학생 우대."
 )
 
 
@@ -89,8 +93,8 @@ BODY = (
             id="FOREIGNER",
         ),
         pytest.param(
-            nat("외국인 유학생", expected="FOREIGNER", required=False),
-            (FIELD, "EQ", "FOREIGNER", False, "외국인 유학생"),
+            nat("외국인 유학생 우대", expected="FOREIGNER", required=False),
+            (FIELD, "EQ", "FOREIGNER", False, "외국인 유학생 우대"),
             id="필수가 아닌 조건",
         ),
     ],
@@ -267,7 +271,8 @@ def test_other_preference_value_conditions_are_still_lowered_to_text():
 # ---------- 4. 공고 단위 규칙(A1)과 첨부 병합 ----------
 
 BOTH_BODY = "모집 대상: 내국인 학생 및 외국인 유학생"
-BOTH_PDF = "선발 기준: 외국 국적의 학부생"
+BOTH_PDF = "선발 기준: 외국인 유학생"
+BOTH_WITH_PREFERENCE = "모집 대상: 내국인 학생. 선발 기준: 외국인 유학생 우대"
 
 
 def test_korean_and_foreigner_required_in_one_source_are_both_lowered():
@@ -290,7 +295,7 @@ def test_korean_in_the_body_and_foreigner_in_an_attachment_are_both_lowered(body
     llm = FakeLlmClient(
         by_marker={
             "모집 대상:": [[nat("내국인 학생")]],
-            "선발 기준:": [[nat("외국 국적의 학부생", expected="FOREIGNER")]],
+            "선발 기준:": [[nat("외국인 유학생", expected="FOREIGNER")]],
         }
     )
     sources = [body_source(BOTH_BODY), pdf_source("3001", [BOTH_PDF])]
@@ -301,21 +306,21 @@ def test_korean_in_the_body_and_foreigner_in_an_attachment_are_both_lowered(body
 
     assert sorted(shape(output)) == [
         ("other", "TEXT", None, True, "내국인 학생"),
-        ("other", "TEXT", None, True, "외국 국적의 학부생"),
+        ("other", "TEXT", None, True, "외국인 유학생"),
     ]
 
 
 def test_required_korean_next_to_an_optional_foreigner_is_not_a_conflict():
     # 공고 단위 규칙은 필수 조건만 본다. 우대는 판정에 들어가지 않는다.
     llm = FakeLlmClient(
-        [[nat("내국인 학생"), nat("외국인 유학생", expected="FOREIGNER", required=False)]],
+        [[nat("내국인 학생"), nat("외국인 유학생 우대", expected="FOREIGNER", required=False)]],
     )
 
-    output = extract(llm, body_source(BOTH_BODY))
+    output = extract(llm, body_source(BOTH_WITH_PREFERENCE))
 
     assert shape(output) == [
         (FIELD, "EQ", "KOREAN", True, "내국인 학생"),
-        (FIELD, "EQ", "FOREIGNER", False, "외국인 유학생"),
+        (FIELD, "EQ", "FOREIGNER", False, "외국인 유학생 우대"),
     ]
 
 
@@ -427,11 +432,15 @@ ALL_CASES = [
 ]
 
 
+TAILS = [(), ("(복수국적자 지원 가능)",), (" 유학생 중 3학년 이상",), ("", " 유학생")]
+
+
+@pytest.mark.parametrize("tails", TAILS)
 @pytest.mark.parametrize("title", [None, "선발제외대상", "지원 결격 사유"])
-def test_refine_never_leaves_nationality_in_a_shape_the_backend_rejects(title):
+def test_refine_never_leaves_nationality_in_a_shape_the_backend_rejects(title, tails):
     lowered = 0
     for case in ALL_CASES:
-        refined = refine(case, exclusion_title=title).requirement
+        refined = refine(case, exclusion_title=title, quote_tails=tails).requirement
         if refined is None:
             continue
         assert backend_accepts(refined), (case.source_quote, case.description, title)
@@ -449,7 +458,8 @@ def test_refine_never_leaves_nationality_in_a_shape_the_backend_rejects(title):
         [
             refined
             for case in ALL_CASES
-            if (refined := refine(case, exclusion_title=title).requirement) is not None
+            if (refined := refine(case, exclusion_title=title, quote_tails=tails).requirement)
+            is not None
         ]
     )
 
@@ -471,3 +481,207 @@ def test_refine_group_never_leaves_nationality_in_a_shape_the_backend_rejects():
             assert all(backend_accepts(item) for item in grouped)
             # 다른 field의 조건은 건드리지 않는다.
             assert grouped[0] == grade
+
+
+# ---------- 7. 12/13 실제 실행에서 나온 틀린 EQ의 모양 ----------
+
+# G1: 인용문이나 설명에 두 값으로 가를 수 없게 하는 말이 있다.
+AMBIGUOUS_QUOTES = [
+    "대한민국 국적을 보유했었거나 현재 보유한 재외 한국인(또는 그 자녀)",
+    "대한민국 국적자(복수국적자 지원 가능)",
+    "대한민국 국적자 및 재외국민",
+    "재외동포 학생",
+    "대한민국 국적자 또는 영주권을 가진 외국인 유학생",
+    "한국 국적을 가졌던 사람",
+    "국적 불문 유학생",
+]
+
+
+@pytest.mark.parametrize("quote", AMBIGUOUS_QUOTES)
+@pytest.mark.parametrize("value", BACKEND_VALUES)
+def test_nationality_with_an_ambiguous_word_in_the_quote_moves_to_other(quote, value):
+    output = extract(
+        FakeLlmClient([[nat(quote, expected=value)]]), body_source(f"응모 자격: {quote}")
+    )
+
+    assert shape(output) == [("other", "TEXT", None, True, quote)]
+    assert output.requirements_complete is True
+
+
+def test_nationality_with_an_ambiguous_word_only_in_the_description_moves_to_other():
+    llm = FakeLlmClient([[nat("대한민국 국적자", description="대한민국 국적자(복수국적 포함)")]])
+
+    output = extract(llm, body_source("응모 자격: 대한민국 국적자"))
+
+    assert shape(output) == [("other", "TEXT", None, True, "대한민국 국적자")]
+
+
+# G2: 모델이 단서를 잘라 내고 국적 부분만 인용했다. 단서는 원문에서 인용문 바로 뒤에 있다.
+CUT_QUOTE = "대한민국 국적 보유자"
+CUT_NOTES = [
+    pytest.param(
+        "4. 지원자격 - 대한민국 국적 보유자(복수국적자 지원 가능) - 학부 2, 3학년",
+        id="바로 뒤 괄호",
+    ),
+    pytest.param("○ 대한민국 국적 보유자 ※복수국적자 지원 가능\n○ 학부 2, 3학년", id="같은 줄 ※"),
+    pytest.param("○ 대한민국 국적 보유자\n※ 재외국민 포함\n○ 학부 2, 3학년", id="다음 줄 ※"),
+    pytest.param("대한민국 국적 보유자. 단, 영주권자는 별도 심사", id="단으로 이어지는 문장"),
+    pytest.param(
+        "1) 대한민국 국적 보유자로서 3학년 2) 대한민국 국적 보유자(복수국적자 지원 가능)",
+        id="인용문이 두 곳에 있고 한 곳에만 단서",
+    ),
+]
+
+
+@pytest.mark.parametrize("text", CUT_NOTES)
+@pytest.mark.parametrize("attached", [False, True])
+def test_nationality_whose_note_was_cut_from_the_quote_moves_to_other(text, attached):
+    source = pdf_source("3001", [text]) if attached else body_source(text)
+
+    output = extract(FakeLlmClient([[nat(CUT_QUOTE)]]), source)
+
+    assert shape(output) == [("other", "TEXT", None, True, CUT_QUOTE)]
+    assert output.requirements_complete is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("4. 지원자격 - 대한민국 국적 보유자 - 학부 2, 3학년", id="단서 없음"),
+        pytest.param(
+            "대한민국 국적 보유자. 재외국민 특별전형 입학자는 별도 공고를 따른다.",
+            id="다음 문장의 낱말",
+        ),
+        pytest.param(
+            "○ 대한민국 국적 보유자\n○ 복수전공자, 재외국민 전형 입학자 포함",
+            id="다음 항목의 낱말",
+        ),
+        pytest.param("대한민국 국적 보유자(만 18세 이상)", id="국적과 무관한 괄호"),
+    ],
+)
+def test_nationality_without_a_note_right_after_the_quote_stays_a_value_condition(text):
+    output = extract(FakeLlmClient([[nat(CUT_QUOTE)]]), body_source(text))
+
+    assert shape(output) == [(FIELD, "EQ", "KOREAN", True, CUT_QUOTE)]
+
+
+# G3: 모델이 우대라고 냈는데 구절에 우대 표지가 없다.
+# 예문에는 다른 낮춤 규칙(절차·제외)의 표지를 넣지 않는다. 넣으면 그 규칙이 먼저 낮춰 이 규칙을
+# 확인하지 못한다.
+@pytest.mark.parametrize(
+    ("text", "quote", "value"),
+    [
+        pytest.param(
+            "유의 사항: 국문 작성 원칙(외국인은 영문으로 작성 가능)",
+            "외국인은 영문으로 작성 가능",
+            "FOREIGNER",
+            id="안내 문장",
+        ),
+        pytest.param("신청 대상: 외국인 유학생", "외국인 유학생", "FOREIGNER", id="자격 문장"),
+        pytest.param("신청 대상: 대한민국 국적자", "대한민국 국적자", "KOREAN", id="KOREAN"),
+    ],
+)
+def test_optional_nationality_without_a_preference_marker_moves_to_other(text, quote, value):
+    llm = FakeLlmClient([[nat(quote, expected=value, required=False)]])
+
+    output = extract(llm, body_source(text))
+
+    assert shape(output) == [("other", "TEXT", None, False, quote)]
+
+
+@pytest.mark.parametrize("value", BACKEND_VALUES)
+def test_optional_nationality_with_the_marker_only_in_the_description_moves_to_other(value):
+    # 우대라는 말이 설명에만 있다. 다른 field의 우대와 같은 규칙(TEXT + required false)을 따른다.
+    llm = FakeLlmClient(
+        [[nat("외국인 유학생", expected=value, required=False, description="외국인 유학생 우대")]]
+    )
+
+    output = extract(llm, body_source("선발 기준: 외국인 유학생"))
+
+    assert shape(output) == [("other", "TEXT", None, False, "외국인 유학생")]
+
+
+@pytest.mark.parametrize(
+    ("quote", "value"),
+    [
+        ("외국인 유학생 우대", "FOREIGNER"),
+        ("외국인 우대", "FOREIGNER"),
+        ("대한민국 국적자 우선 선발", "KOREAN"),
+        ("내국인 가산점 3점", "KOREAN"),
+    ],
+)
+def test_optional_nationality_with_a_preference_marker_in_the_quote_is_kept(quote, value):
+    # 필수 FOREIGNER의 "유학생" 규칙은 우대에는 쓰지 않는다. 우대는 판정에 들어가지 않는다.
+    llm = FakeLlmClient([[nat(quote, expected=value, required=False)]])
+
+    output = extract(llm, body_source(f"선발 기준: {quote}"))
+
+    assert shape(output) == [(FIELD, "EQ", value, False, quote)]
+
+
+# G4: 필수 FOREIGNER는 "외국인 유학생"일 때만 값 조건으로 둔다.
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        pytest.param(
+            "외국인 대학생을 위한 ○○ 현지 여름 과정 장학금 2027 - 지원자격: 학사 과정 학생",
+            "외국인 대학생을 위한",
+            id="사업 이름",
+        ),
+        pytest.param("신청 대상: 외국인", "외국인", id="외국인 한 낱말"),
+        pytest.param("신청 대상: 외국 국적의 학부생", "외국 국적의 학부생", id="유학생이 아님"),
+        pytest.param(
+            "글로벌 외국인 장학금 안내. 신청 대상: 외국인 유학생",
+            "외국인",
+            id="인용문이 두 곳에 있고 한 곳만 유학생으로 이어짐",
+        ),
+        pytest.param(
+            "신청 대상: 외국인 (교환학생·유학생 포함)", "외국인", id="유학생이 괄호 안에만 있음"
+        ),
+    ],
+)
+def test_required_foreigner_that_is_not_about_foreign_students_moves_to_other(text, quote):
+    llm = FakeLlmClient([[nat(quote, expected="FOREIGNER", description="외국인이어야 한다")]])
+
+    output = extract(llm, body_source(text))
+
+    assert shape(output) == [("other", "TEXT", None, True, quote)]
+    assert output.requirements_complete is True
+
+
+@pytest.mark.parametrize(
+    ("text", "quote"),
+    [
+        pytest.param(
+            "신청 대상: 재학 중인 외국인 유학생", "재학 중인 외국인 유학생", id="인용문에 유학생"
+        ),
+        pytest.param("신청 대상: 외국인유학생", "외국인유학생", id="붙여 쓴 유학생"),
+        pytest.param("신청 대상: 외국인 유학생 중 3학년 이상", "외국인", id="바로 뒤가 유학생"),
+        pytest.param(
+            "외국인 유학생 장학금 안내. 신청 대상: 외국인 유학생",
+            "외국인",
+            id="두 곳 모두 유학생으로 이어짐",
+        ),
+    ],
+)
+def test_required_foreigner_about_foreign_students_stays_a_value_condition(text, quote):
+    llm = FakeLlmClient([[nat(quote, expected="FOREIGNER", description="외국인 유학생")]])
+
+    output = extract(llm, body_source(text))
+
+    assert shape(output) == [(FIELD, "EQ", "FOREIGNER", True, quote)]
+
+
+def test_required_korean_does_not_need_the_foreign_student_word():
+    output = extract(FakeLlmClient([[nat("내국인 학생")]]), body_source("모집 대상: 내국인 학생"))
+
+    assert shape(output) == [(FIELD, "EQ", "KOREAN", True, "내국인 학생")]
+
+
+def test_refine_without_the_source_treats_a_bare_foreigner_as_not_a_student():
+    # 원문에서 뒤 글을 찾지 못했으면(quote_tails 없음) 인용문만으로 판단한다.
+    bare = requirement("외국인", "FOREIGNER", True, "외국인이어야 한다")
+    student = requirement("외국인 유학생", "FOREIGNER", True, "외국인 유학생")
+
+    assert refine(bare).requirement.field == "other"
+    assert refine(student).requirement == student
