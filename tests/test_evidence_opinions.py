@@ -24,6 +24,7 @@ from src.service.modules.condition_analysis.chunker import split_sources
 from src.service.modules.condition_analysis.evidence import (
     CODE_ONLY_REASON,
     NO_STUDENT_VALUE_REASON,
+    PROMPT_VERSION,
     SCHEMA_NAME,
     load_prompt,
 )
@@ -780,7 +781,7 @@ def test_log_has_counts_but_no_texts_or_student_values(index, make_opinions, cap
     assert "errors=timeout:1" in message
     assert "met=1 notMet=0 needsReview=0 downgraded=0" in message
     assert "droppedQuotes=not_in_passages:1" in message
-    assert "model=fake-model prompt=v3" in message
+    assert f"model=fake-model prompt={PROMPT_VERSION}" in message
     secrets = (
         INCOME,
         RECOMMEND,

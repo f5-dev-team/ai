@@ -92,7 +92,7 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 | `LLM_PROVIDER` | `openai` 또는 `mock`. 없으면 `openai`. 키가 없거나 모르는 값이면 분석이 `FAILED`로 끝납니다 |
 | `LLM_MODEL` | 기본 `gpt-5.4-mini` |
 | `LLM_REASONING_EFFORT` | 기본 `none` |
-| `CONDITION_LLM_MODEL` | 조건 의견(`condition-analyses`)용 모델. 없으면 `LLM_MODEL`을 씁니다 |
+| `CONDITION_LLM_MODEL` | 조건 의견(`condition-analyses`)용 모델. 없으면 `LLM_MODEL`을 씁니다. 권장 `gpt-5.4` |
 | `CONDITION_LLM_REASONING_EFFORT` | 조건 의견용 추론 강도. 없으면 `LLM_REASONING_EFFORT`를 씁니다 |
 | `CHROMA_DIR` | 공고 원문 색인을 저장할 폴더. 없으면 색인을 만들지 않고 `condition-analyses`는 404를 줍니다 |
 | `EMBEDDING_MODEL` | 색인과 검색에 쓰는 임베딩 모델. 기본 `text-embedding-3-small` |

@@ -412,8 +412,42 @@ def test_prompt_states_the_rules_the_code_relies_on():
     assert "따르지 않는다" in prompt
 
 
-def test_prompt_version_is_v3():
-    assert evidence.PROMPT_VERSION == "v3"
+def test_prompt_version_is_v4():
+    assert evidence.PROMPT_VERSION == "v4"
+
+
+def test_prompt_handles_conditions_that_can_be_checked_only_in_part():
+    """12/12 2차 실제 실행: 제외 대상이 여러 개 적힌 조건에 재학생을 주면 두 모델 모두 MET을 냈고,
+
+    작은 모델은 확인할 수 없는 이수 학점을 NOT_MET의 이유로 삼았다.
+    """
+    status_section = load_prompt().split("## status", 1)[1].split("## 학생 정보 읽는 법", 1)[0]
+
+    assert (
+        "제외 목록이나 조건 중 일부만 학생 정보로 확인할 수 있으면 `NEEDS_REVIEW`로 하고, "
+        "`reason`에 확인할 항목을 적는다." in status_section
+    )
+    assert "확인할 수 없는 부분을 `NOT_MET`의 이유로 삼지 않는다." in status_section
+    # 확인한 항목만으로 결론이 나는 경우는 그대로 판단해야 한다.
+    # 이 줄이 빠지면 휴학생에게 NOT_MET을 내지 못한다.
+    assert "제외 목록 중 하나에 해당하면 `NOT_MET`이다." in status_section
+    rows = {
+        tuple(cell.strip() for cell in line.split("|")[1:3]): line.split("|")[3]
+        for line in status_section.splitlines()
+        if line.startswith(("| 졸업생과", "| 15학점"))
+    }
+    assert [status.split("`")[1] for status in rows.values()] == [
+        "NEEDS_REVIEW",
+        "NOT_MET",
+        "NEEDS_REVIEW",
+        "NOT_MET",
+    ]
+
+
+def test_prompt_tells_how_to_word_the_reason_of_a_partly_checked_condition():
+    reason_section = load_prompt().split("## reason", 1)[1].split("## 원문 조각과", 1)[0]
+
+    assert "확인할 항목을 먼저 적고" in reason_section
 
 
 def test_prompt_defines_status_by_whether_the_condition_blocks_the_application():
