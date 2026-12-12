@@ -271,7 +271,8 @@ class ConditionExtractor:
         refined = sum((result.refined for result in results), Counter())
         merged = 0
         if self._refine:
-            # 공고 단위 규칙: 함께 있으면 아무도 통과할 수 없는 EQ 필수 조건을 낮추거나 합친다.
+            # 공고 단위 규칙: 함께 만족할 수 없거나 기준이 갈린 필수 값 조건을 낮추거나 합친다.
+            # 중복 제거보다 먼저 한다. 낮춰진 조건은 값이 없어 인용문까지 같아야 중복으로 지워진다.
             # 합쳐서 줄어든 조건은 놓친 조건이 아니므로 requirementsComplete를 낮추지 않는다.
             grouped = refine_group(collected)
             refined.update(rule for rule in grouped.applied if rule is not None)

@@ -142,6 +142,8 @@ UNCHANGED = [
         id="학년 조건과 다른 절의 제외",
     ),
     pytest.param(req("간호학과", "department", "EQ", "간호학과"), id="학과"),
+    pytest.param(req("2학년 또는 3학년", "grade", "IN", [2, 3]), id="또는이 인용문 가운데에 있음"),
+    pytest.param(req("일반대 3학년 이상 또는"), id="TEXT 조건은 또는으로 끝나도 그대로"),
     pytest.param(
         req("2026년 2학기 1·2구간", "incomeBracket", "IN", [1, 2]), id="구간 나열은 범위가 아님"
     ),
@@ -254,6 +256,24 @@ DOWNGRADED = [
         Rule.NOT_VOLUNTEER,
         "other",
         id="근로 가능 시간이 봉사 시간으로 뽑힘",
+    ),
+    pytest.param(
+        req("전문대 1학년 2학기 이상(편입생 포함) 또는", "grade", "GTE", 1),
+        Rule.TRAILING_OR,
+        "grade",
+        id="인용문이 또는으로 끝남",
+    ),
+    pytest.param(
+        req("직전 학기 평점 3.0 이상 혹은,", "previousSemesterGpa", "GTE", 3.0, scale=4.5),
+        Rule.TRAILING_OR,
+        "previousSemesterGpa",
+        id="혹은 뒤에 쉼표",
+    ),
+    pytest.param(
+        req("(소득 3구간 이하이거나)", "incomeBracket", "LTE", 3),
+        Rule.TRAILING_OR,
+        "incomeBracket",
+        id="거나 뒤에 닫는 괄호",
     ),
 ]
 
@@ -588,13 +608,46 @@ def test_two_required_eq_conditions_with_different_values_become_text():
         pytest.param(
             [
                 req("경주시·포항시", "residenceAddress", "IN", ["경주시", "포항시"]),
-                req("울산광역시", "residenceAddress", "IN", ["울산광역시"]),
+                req("포항시", "residenceAddress", "EQ", "포항시"),
             ],
-            id="IN은 이 규칙의 대상이 아님",
+            id="값이 달라도 겹치는 값이 있음(학년이 아님)",
         ),
         pytest.param(
-            [req("1구간", "incomeBracket", "EQ", 1), req("2구간", "incomeBracket", "EQ", 2)],
-            id="대상 field가 아님",
+            [
+                req("8구간 이하", "incomeBracket", "LTE", 8),
+                req("3구간 이하", "incomeBracket", "LTE", 3),
+            ],
+            id="소득 기준이 달라도 함께 만족할 수 있음",
+        ),
+        pytest.param(
+            [
+                req("평점 3.0 이상", "cumulativeGpa", "GTE", 3.0, scale=4.5),
+                req("평점 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
+            ],
+            id="학점 기준이 달라도 함께 만족할 수 있음",
+        ),
+        pytest.param(
+            [req("만 39세 이하", "age", "LTE", 39), req("만 19세 이상", "age", "GTE", 19)],
+            id="나이 범위",
+        ),
+        pytest.param(
+            [req("3학년 이상", "grade", "GTE", 3), req("3학년 이상인 자", "grade", "GTE", 3)],
+            id="학년 값이 같음(중복 제거에 맡긴다)",
+        ),
+        pytest.param(
+            [req("3학년", "grade", "EQ", 3), req("3학년 재학생", "grade", "IN", [3])],
+            id="EQ 3과 IN [3]은 같은 값",
+        ),
+        pytest.param(
+            [
+                req("3학년 이상", "grade", "GTE", 3),
+                req("1학년 이상", "grade", "GTE", 1, required=False),
+            ],
+            id="학년 하나는 우대",
+        ),
+        pytest.param(
+            [req("3학년 이상", "grade", "GTE", 3), req("전문대는 1학년 2학기 이상", "grade")],
+            id="학년 하나는 이미 TEXT",
         ),
         pytest.param(
             [address("경주시"), req("3학년", "grade", "EQ", 3)], id="field가 다르면 따로 본다"
@@ -607,6 +660,149 @@ def test_group_rule_leaves_conditions_that_do_not_conflict(requirements):
 
     assert refined.requirements == requirements
     assert refined.applied == (None,) * len(requirements)
+
+
+def lowered(requirement: Requirement) -> Requirement:
+    return requirement.model_copy(
+        update={"operator": "TEXT", "expected_value": None, "gpa_scale": None}
+    )
+
+
+# 같은 field의 필수 값 조건을 함께 만족하는 값이 없다. 모든 field, 모든 값 연산자에서 본다.
+CONFLICTING = [
+    pytest.param(
+        # 12/12 운영 33번: 목록 제목의 "1~2학년 대상"과 본문의 "3학년 이상"이 함께 필수로 나왔다.
+        [req("1~2학년 대상", "grade", "IN", [1, 2]), req("3학년 이상", "grade", "GTE", 3)],
+        id="학년 IN과 GTE",
+    ),
+    pytest.param(
+        [req("1,2학년", "grade", "IN", [1, 2]), req("3학년", "grade", "EQ", 3)],
+        id="학년 IN과 EQ",
+    ),
+    pytest.param(
+        [
+            req("경주시·포항시", "residenceAddress", "IN", ["경주시", "포항시"]),
+            req("울산광역시", "residenceAddress", "IN", ["울산광역시"]),
+        ],
+        id="겹치지 않는 IN 둘",
+    ),
+    pytest.param(
+        [req("1구간", "incomeBracket", "EQ", 1), req("2구간", "incomeBracket", "EQ", 2)],
+        id="소득 구간 EQ 둘",
+    ),
+    pytest.param(
+        [
+            req("평점 3.5 이상", "previousSemesterGpa", "GTE", 3.5, scale=4.5),
+            req("평점 3.0 이하", "previousSemesterGpa", "LTE", 3.0, scale=4.5),
+        ],
+        id="겹치지 않는 학점 구간",
+    ),
+    pytest.param(
+        [req("만 30세 이상", "age", "GTE", 30), req("만 19세", "age", "EQ", 19)],
+        id="나이 GTE와 EQ",
+    ),
+    pytest.param(
+        [
+            req("간호학과, 물리치료학과", "department", "IN", ["간호학과", "물리치료학과"]),
+            req("컴퓨터공학과", "department", "EQ", "컴퓨터공학과"),
+            req("전자공학과 등", "department", "IN", ["전자공학과", "기계공학과"]),
+        ],
+        id="학과 목록 둘과 EQ",
+    ),
+]
+
+
+@pytest.mark.parametrize("requirements", CONFLICTING)
+def test_required_value_conditions_no_value_can_satisfy_together_become_text(requirements):
+    refined = refine_group(requirements)
+
+    assert refined.applied == (Rule.CONFLICTING_VALUES,) * len(requirements)
+    # required, 인용문, 설명, 위치는 그대로다.
+    assert refined.requirements == [lowered(requirement) for requirement in requirements]
+    assert validate_requirements(refined.requirements, True, set()).rejected == []
+
+
+# 학년 기준이 조건마다 다르다(함께 만족하는 값은 있다). 학년에서만 본다.
+DIFFERENT_GRADES = [
+    pytest.param(
+        # 일반대 "3학년 이상"과 전문대 "1학년 2학기 이상"이 조건 둘로 나뉘었다.
+        [req("3학년 이상", "grade", "GTE", 3), req("전문대 1학년 이상", "grade", "GTE", 1)],
+        id="GTE 둘",
+    ),
+    pytest.param(
+        [
+            req("4년제 3~4학년", "grade", "IN", [3, 4]),
+            req("6년제 3~6학년", "grade", "IN", [3, 4, 5, 6]),
+        ],
+        id="학제별 IN 둘",
+    ),
+    pytest.param(
+        [req("3학년 이상", "grade", "GTE", 3), req("3학년", "grade", "EQ", 3)],
+        id="GTE와 EQ",
+    ),
+    pytest.param(
+        [req("2학년 이상", "grade", "GTE", 2), req("3학년 이하", "grade", "LTE", 3)],
+        id="GTE와 LTE로 나뉜 범위도 낮춘다",
+    ),
+]
+
+
+@pytest.mark.parametrize("requirements", DIFFERENT_GRADES)
+def test_required_grade_conditions_with_different_values_become_text(requirements):
+    refined = refine_group(requirements)
+
+    assert refined.applied == (Rule.DIFFERENT_VALUES,) * len(requirements)
+    assert refined.requirements == [lowered(requirement) for requirement in requirements]
+    assert validate_requirements(refined.requirements, True, set()).rejected == []
+
+
+def test_group_rule_lowers_every_required_value_condition_of_the_field_and_nothing_else():
+    # 같은 field라도 우대 조건과 이미 TEXT인 조건은 판단에 넣지 않고 건드리지도 않는다.
+    optional = req("4학년 우대", "grade", "EQ", 4, required=False)
+    text = req("전문대는 1학년 2학기 이상", "grade")
+    age = req("만 39세 이하", "age", "LTE", 39)
+    low, same, high = (
+        req("1~2학년 대상", "grade", "IN", [1, 2]),
+        req("3학년 이상인 자", "grade", "GTE", 3),
+        req("3학년 이상", "grade", "GTE", 3),
+    )
+
+    refined = refine_group([optional, low, text, age, same, high])
+
+    conflict = Rule.CONFLICTING_VALUES
+    assert refined.applied == (None, conflict, None, None, conflict, conflict)
+    assert refined.requirements == [optional, lowered(low), text, age, lowered(same), lowered(high)]
+
+
+def test_gpa_scale_is_cleared_when_the_group_rule_lowers_a_gpa_condition():
+    high = req("평점 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5)
+    low = req("평점 3.0 이하", "cumulativeGpa", "LTE", 3.0, scale=4.5)
+
+    refined = refine_group([high, low])
+
+    assert [requirement.gpa_scale for requirement in refined.requirements] == [None, None]
+
+
+def test_value_list_is_not_merged_when_the_values_can_be_satisfied_together():
+    # 같은 값이 여러 번 나온 것은 목록이 아니다.
+    requirements = [address("가나", "75") for _ in range(VALUE_LIST_MIN + 1)]
+
+    refined = refine_group(requirements)
+
+    assert refined.requirements == requirements
+
+
+def test_long_value_list_is_not_merged_in_a_field_outside_the_list_fields():
+    # 12/12 34건 5번: 소득 구간 표가 incomeBracket EQ 1~5로 뽑혔다. 낮추기만 하고 각각 남긴다.
+    brackets = [
+        located(req(f"{number}구간", "incomeBracket", "EQ", number), "75")
+        for number in range(1, VALUE_LIST_MIN + 1)
+    ]
+
+    refined = refine_group(brackets)
+
+    assert refined.applied == (Rule.CONFLICTING_VALUES,) * len(brackets)
+    assert refined.requirements == [lowered(requirement) for requirement in brackets]
 
 
 def test_long_value_list_from_one_source_is_merged_into_one_text_condition():

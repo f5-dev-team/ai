@@ -38,6 +38,7 @@ class Rule(StrEnum):
     PREFERENCE_MIXED = "preference_mixed"
     INCOME_RANGE = "income_range"
     NOT_VOLUNTEER = "not_volunteer"
+    TRAILING_OR = "trailing_or"
     # 필수 → 우대
     PREFERENCE = "preference"
     # 표기만
@@ -47,6 +48,7 @@ class Rule(StrEnum):
     EXCLUSION_TITLE = "exclusion_title"
     # 공고 단위(조건 여러 개를 함께 본다)
     CONFLICTING_VALUES = "conflicting_values"
+    DIFFERENT_VALUES = "different_values"
     VALUE_LIST = "value_list"
 
 
@@ -65,10 +67,17 @@ class GroupRefined:
     applied: tuple[Rule | None, ...]
 
 
-# 학생이 값을 하나만 갖는 field. 값이 다른 EQ 필수 조건 둘을 동시에 통과할 수 없다.
-_SINGLE_VALUE_FIELDS = ("residenceAddress", "department", "grade", "enrollmentStatus", "gender")
+# 필수 값 조건의 값이 서로 다르기만 해도 낮추는 field(함께 만족하는 값이 있어도 낮춘다).
+# 학년 기준이 조건마다 다르면 대상 집단(일반대·전문대, 학제)에 따라 기준이 갈린 문장이 조건
+# 여러 개로 나뉜 것이다. AND로 묶이면 좁은 쪽이 다른 집단의 대상자를 떨어뜨린다.
+_DIFFERENT_VALUE_FIELDS = frozenset({"grade"})
 # 한 출처에서 값이 이만큼 나열되면 목록(국가·학교·학과 표)으로 보고 조건 하나로 합친다.
 VALUE_LIST_MIN = 5
+# 목록으로 합치는 field. 학생이 값을 하나만 갖고, 긴 목록이 표로 나오는 것들이다.
+# 그 밖의 field는 낮추기만 하고 조건과 인용문을 각각 남긴다.
+_VALUE_LIST_FIELDS = frozenset(
+    {"residenceAddress", "department", "grade", "enrollmentStatus", "gender"}
+)
 
 
 _TRAILING = re.compile(r"[\s.。;:,)\]】〕]+$")
@@ -152,6 +161,10 @@ _PREFERENCE = re.compile(
     r"우대|우선\s*(?:선발|지원|선정|순위|배정)|우선적|가산점|(?<![가-힣])가점|배점"
 )
 
+# 인용문이 OR 연결어에서 끊겼다: "전문대 1학년 2학기 이상 또는", "3학년 이상이거나,"
+# 이어지는 갈래가 인용문 밖에 있으므로 이 값만으로 판정하면 안 된다.
+_TRAILING_OR = re.compile(r"(?:또는|혹은|거나)[\s.,;:·ㆍ/)\]】〕]*$")
+
 _RANGE_MARK = r"\s*[~∼～\-–]\s*"
 _INCOME_RANGE = re.compile(rf"\d+\s*(?:구간|분위)?{_RANGE_MARK}\d+\s*(?:구간|분위)")
 
@@ -232,53 +245,115 @@ def exclusion_description(title: str, quote: str) -> str:
 
 
 def refine_group(requirements: list[Requirement]) -> GroupRefined:
-    """공고 하나의 조건 전체를 보고, 함께 있으면 아무도 통과할 수 없는 EQ 필수 조건을 낮춘다.
+    """공고 하나의 조건 전체를 보고, 함께 두면 판정이 틀어지는 필수 값 조건을 TEXT로 낮춘다.
 
-    Backend는 필수 조건을 AND로 묶는다. 같은 field에 값이 다른 EQ 필수 조건이 둘 이상이면
-    (대상 국가 목록이 `residenceAddress EQ` 141개로 뽑힌 경우) 모든 학생이 부적격이 된다.
-    - 같은 출처에서 값이 VALUE_LIST_MIN개 이상: 목록으로 보고 TEXT 조건 하나로 합친다.
-      인용문은 원문에 있어야 하므로 첫 항목의 것을 쓴다.
-    - 그보다 적으면: 각각 TEXT로 낮춘다(required는 그대로).
+    Backend는 필수 조건을 하나씩 판정해 AND로 묶는다. 같은 field의 필수 값 조건(TEXT가 아닌 조건)을
+    함께 보고 아래에 해당하면 그 field의 필수 값 조건을 모두 낮춘다. required와 인용문은 그대로다.
+    - 함께 만족하는 값이 없다(`grade IN [1, 2]`와 `grade GTE 3`, 값이 다른 `EQ` 둘): 모든 학생이
+      부적격이 된다. 모든 field에서 본다.
+    - 값이 서로 다르다(`grade GTE 3`과 `grade GTE 1`): 대상 집단에 따라 갈린 기준이다. 학년만 본다.
+
+    낮추는 조건 가운데 같은 출처의 EQ 값이 VALUE_LIST_MIN종 이상이면(대상 국가 목록이
+    `residenceAddress EQ` 141개로 뽑힌 경우) 목록으로 보고 TEXT 조건 하나로 합친다.
+    인용문은 원문에 있어야 하므로 첫 항목의 것을 쓴다. _VALUE_LIST_FIELDS에서만 합친다.
     """
     applied: list[Rule | None] = [None] * len(requirements)
     changed: dict[int, Requirement] = {}
     removed: set[int] = set()
-    for field in _SINGLE_VALUE_FIELDS:
-        members = [
-            position
-            for position, requirement in enumerate(requirements)
-            if requirement.required and requirement.field == field and requirement.operator == "EQ"
-        ]
-        if len({repr(requirements[position].expected_value) for position in members}) < 2:
+    by_field: dict[str, list[int]] = {}
+    for position, requirement in enumerate(requirements):
+        if requirement.required and requirement.operator != "TEXT":
+            by_field.setdefault(requirement.field, []).append(position)
+    for field, members in by_field.items():
+        rule = _group_rule(field, [requirements[position] for position in members])
+        if rule is None:
+            continue
+        for position in members:
+            changed[position] = _as_text(requirements[position])
+            applied[position] = rule
+        if field not in _VALUE_LIST_FIELDS:
             continue
         by_source: dict[str | None, list[int]] = {}
         for position in members:
+            if requirements[position].operator != "EQ":
+                continue
             location = requirements[position].source_location
             by_source.setdefault(location.document_id if location else None, []).append(position)
         for group in by_source.values():
             count = len({repr(requirements[position].expected_value) for position in group})
-            if count >= VALUE_LIST_MIN:
-                first = requirements[group[0]]
-                changed[group[0]] = _as_text(
-                    first,
-                    description=(
-                        f"다음 목록 중 하나에 해당({count}개 항목, 원문의 목록 확인): "
-                        f"{first.source_quote} 등"
-                    ),
-                )
-                removed.update(group[1:])
-                for position in group:
-                    applied[position] = Rule.VALUE_LIST
-            else:
-                for position in group:
-                    changed[position] = _as_text(requirements[position])
-                    applied[position] = Rule.CONFLICTING_VALUES
+            if count < VALUE_LIST_MIN:
+                continue
+            first = requirements[group[0]]
+            changed[group[0]] = _as_text(
+                first,
+                description=(
+                    f"다음 목록 중 하나에 해당({count}개 항목, 원문의 목록 확인): "
+                    f"{first.source_quote} 등"
+                ),
+            )
+            removed.update(group[1:])
+            for position in group:
+                applied[position] = Rule.VALUE_LIST
     kept = [
         changed.get(position, requirement)
         for position, requirement in enumerate(requirements)
         if position not in removed
     ]
     return GroupRefined(kept, tuple(applied))
+
+
+def _group_rule(field: str, group: list[Requirement]) -> Rule | None:
+    """같은 field의 필수 값 조건들에 걸리는 공고 단위 규칙. 걸리지 않으면 None."""
+    # 값이 모두 같으면 같은 조건이 여러 번 뽑힌 것이다. 중복 제거(extractor)에 맡긴다.
+    if len({_value_key(item) for item in group}) < 2:
+        return None
+    if not _can_all_pass(group):
+        return Rule.CONFLICTING_VALUES
+    if field in _DIFFERENT_VALUE_FIELDS:
+        return Rule.DIFFERENT_VALUES
+    return None
+
+
+def _can_all_pass(group: list[Requirement]) -> bool:
+    """모든 조건을 함께 만족하는 값이 하나라도 있는지.
+
+    조건에 적힌 값만 넣어 보면 된다. EQ·IN이 있으면 함께 만족하는 값은 그 목록 안에 있고,
+    GTE·LTE만 있으면 겹치는 구간의 아래 끝이 GTE에 적힌 값이다.
+    """
+    candidates = [value for item in group for value in _values(item)]
+    return any(all(_accepts(item, value) for item in group) for value in candidates)
+
+
+def _accepts(requirement: Requirement, value: object) -> bool:
+    if requirement.operator in ("GTE", "LTE"):
+        bound = requirement.expected_value
+        if not _is_number(value) or not _is_number(bound):
+            return False
+        return value >= bound if requirement.operator == "GTE" else value <= bound
+    return any(_same_value(value, option) for option in _values(requirement))
+
+
+def _same_value(left: object, right: object) -> bool:
+    if _is_number(left) and _is_number(right):
+        return left == right
+    return type(left) is type(right) and left == right
+
+
+def _is_number(value: object) -> bool:
+    return type(value) in (int, float)
+
+
+def _value_key(requirement: Requirement) -> tuple[object, ...]:
+    """값이 같은 조건인지 비교하는 키. `EQ 3`과 `IN [3]`, `3`과 `3.0`은 같다."""
+    if requirement.operator in ("GTE", "LTE"):
+        return requirement.operator, _plain(requirement.expected_value)
+    return "IN", frozenset(_plain(value) for value in _values(requirement))
+
+
+def _plain(value: object) -> object:
+    if _is_number(value):
+        return float(value)
+    return value if type(value) is str else repr(value)
 
 
 def _as_text(requirement: Requirement, **changes: object) -> Requirement:
@@ -339,6 +414,8 @@ def _downgrade_rule(requirement: Requirement, quote: str) -> Rule | None:
         return Rule.INCOME_RANGE
     if _PROCEDURE_ACTION.search(quote):
         return Rule.PROCEDURE_MIXED
+    if _TRAILING_OR.search(quote):
+        return Rule.TRAILING_OR
     return None
 
 
