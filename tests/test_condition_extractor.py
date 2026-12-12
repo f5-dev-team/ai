@@ -1291,7 +1291,6 @@ def test_item_that_also_appears_under_a_qualification_title_is_left_alone():
 
 def test_each_source_is_checked_against_its_own_titles():
     # 같은 인용문이 본문에서는 지원자격 아래, 첨부에서는 제외 제목 아래에 있다.
-    # (field까지 같으면 중복 제거가 본문 것 하나만 남긴다. 여기서는 field를 다르게 둔다.)
     llm = FakeLlmClient(
         by_marker={
             "□ 지원자격": [[cond("졸업예정자", description="졸업예정자")]],
@@ -1310,6 +1309,85 @@ def test_each_source_is_checked_against_its_own_titles():
     assert [(r.description, r.source_location) for r in output.requirements] == [
         ("졸업예정자", None),
         ("제외대상: 졸업예정자", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
+def test_exclusion_item_is_kept_next_to_the_same_quote_from_the_body():
+    # 본문의 "재학생"은 자격이고 첨부의 "재학생"은 제외 대상이다. 첨부의 값 조건은 제외 제목 규칙이
+    # TEXT로 낮추므로 구조와 인용문이 본문 것과 같아진다. 뜻이 반대라 하나로 합치지 않는다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 지원자격": [
+                [cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]
+            ],
+            "2. 제외대상": [
+                [cond("재학생", "enrollmentStatus", "EQ", "ENROLLED", description="재학생")]
+            ],
+        }
+    )
+    sources = [
+        body_source("□ 지원자격 - 재학생"),
+        pdf_source("3001", ["2. 제외대상\n가. 재학생"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.operator, r.description, r.source_location) for r in output.requirements] == [
+        ("TEXT", "재학생이어야 한다", None),
+        ("TEXT", "제외대상: 재학생", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
+def test_exclusion_item_described_in_a_sentence_is_kept_too():
+    # 모델이 설명을 이미 부정문으로 쓰면 제목을 붙이지 않는다. 그때도 제외 조건으로 알아본다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 지원자격": [
+                [cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]
+            ],
+            "2. 제외대상": [
+                [
+                    cond(
+                        "재학생",
+                        "enrollmentStatus",
+                        "EQ",
+                        "ENROLLED",
+                        description="재학생은 지원할 수 없다",
+                    )
+                ]
+            ],
+        }
+    )
+    sources = [
+        body_source("□ 지원자격 - 재학생"),
+        pdf_source("3001", ["2. 제외대상\n가. 재학생"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [r.description for r in output.requirements] == [
+        "재학생이어야 한다",
+        "재학생은 지원할 수 없다",
+    ]
+
+
+def test_same_exclusion_item_in_the_body_and_an_attachment_is_still_merged():
+    # 둘 다 제외 조건이면 같은 조건의 사본이다. 본문 것 하나만 남긴다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 선발제외대상": [[cond("휴학생", "enrollmentStatus", description="휴학생")]],
+            "2. 제외대상": [[cond("휴학생", "enrollmentStatus", description="휴학생")]],
+        }
+    )
+    sources = [
+        body_source("□ 선발제외대상 - 휴학생"),
+        pdf_source("3001", ["2. 제외대상\n가. 휴학생"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.description, r.source_location) for r in output.requirements] == [
+        ("선발제외대상: 휴학생", None)
     ]
 
 

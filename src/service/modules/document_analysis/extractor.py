@@ -51,7 +51,7 @@ from src.service.modules.document_analysis.period import ApplicationPeriod, choo
 from src.service.modules.document_analysis.period_label import has_application_label
 from src.service.modules.document_analysis.postprocess import refine as refine_requirement
 from src.service.modules.document_analysis.postprocess import refine_group
-from src.service.modules.document_analysis.priority import with_priority
+from src.service.modules.document_analysis.priority import is_exclusion, with_priority
 from src.service.modules.document_analysis.quotes import (
     SourceIndex,
     has_broken_decimal,
@@ -724,7 +724,11 @@ def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
     # 연도·학기("2026년 1학기"), 거주 기간("2년 이상")처럼 값에 담기지 않는 단서는 인용문에만 있다.
     # 그래서 operator와 관계없이 인용문(공백을 정리한 것)까지 같아야 같은 조건으로 본다.
     # 같은 조건이 두 번 남는 것은 판정에 영향이 없지만, 다른 조건을 잃으면 학생이 놓친다.
-    return (*_structure_key(requirement), requirement.source_quote)
+    #
+    # 제외 조건인지도 함께 본다. 인용문이 같아도 뜻이 반대일 수 있다. 본문의 "재학생"(자격)과
+    # 첨부의 제외 제목 아래 "재학생"(제외 대상)은 후처리 뒤 둘 다 TEXT라 구조와 인용문이 같다.
+    # 설명만 다르다("재학생이어야 한다" / "선발제외대상: 재학생").
+    return (*_structure_key(requirement), requirement.source_quote, is_exclusion(requirement))
 
 
 def _value_only_key(requirement: Requirement) -> tuple[object, ...] | None:
