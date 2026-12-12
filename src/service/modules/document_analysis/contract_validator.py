@@ -342,6 +342,20 @@ def _check(raw: dict[str, object], document_ids: frozenset[str]) -> Requirement:
         raise _Rejected("schema") from None
 
 
+def has_valid_expected_value(field: str, operator: str, expected: object) -> bool:
+    """값 조건의 expectedValue가 아래 두 검사(타입, operator별 값)를 통과하는지.
+
+    후처리가 "값을 서로 비교해도 되는 조건"을 고를 때 쓴다. 통과하지 못한 조건은 후처리가 건드리지
+    않고 그대로 두어, validate_requirements가 전과 같이 빼고 requirementsComplete를 낮춘다.
+    """
+    try:
+        _check_expected_value_type(expected)
+        _check_expected_value(field, operator, expected)
+    except _Rejected:
+        return False
+    return True
+
+
 def _check_expected_value_type(expected: object) -> None:
     """B2, C1, C2, C5. expectedValue는 null, 숫자, 문자열, 또는 숫자·문자열의 배열이다."""
     if expected is None:

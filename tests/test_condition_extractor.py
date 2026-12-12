@@ -990,15 +990,17 @@ def test_conditions_that_differ_only_by_a_qualifier_in_the_quote_are_both_kept(f
             2,
             id="구조 같음, 인용문 다름",
         ),
+        # 값·operator가 다른 경우는 공고 단위 후처리(refine_group)가 건드리지 않는 조건으로 본다.
+        # 학년은 값이 다르면 둘 다 TEXT가 되어 아래 "후처리가 낮춘 조건" 테스트로 간다.
         pytest.param(
-            cond("3학년 이상", "grade", "GTE", 3),
-            cond("3학년 이상", "grade", "GTE", 4),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.0, scale=4.5),
             2,
             id="값 다름",
         ),
         pytest.param(
-            cond("3학년 이상", "grade", "GTE", 3),
-            cond("3학년 이상", "grade", "EQ", 3),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5),
+            cond("직전 학기 평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "EQ", 3.5, scale=4.5),
             2,
             id="operator 다름",
         ),
@@ -1015,8 +1017,9 @@ def test_conditions_that_differ_only_by_a_qualifier_in_the_quote_are_both_kept(f
             id="gpaScale 다름",
         ),
         pytest.param(
-            cond("3학년 이상", "incomeBracket", "EQ", 3),
-            cond("3학년 이상", "incomeBracket", "EQ", "3"),
+            # 필수면 함께 만족할 수 없는 값이라 후처리가 둘 다 TEXT로 낮춘다. 우대로 둔다.
+            cond("3학년 이상", "incomeBracket", "EQ", 3, required=False),
+            cond("3학년 이상", "incomeBracket", "EQ", "3", required=False),
             2,
             id='3과 "3"은 다른 값',
         ),
@@ -1027,6 +1030,76 @@ def test_duplicate_rule(first, second, kept):
 
     assert len(output.requirements) == kept
     assert output.requirements[0].source_quote == first["sourceQuote"]
+
+
+# ---------- 공고 단위 후처리는 중복 제거보다 먼저 한다 ----------
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상", "grade", "GTE", 4),
+            id="학년 값이 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "IN", [1, 2]),
+            cond("3학년 이상", "grade", "GTE", 3),
+            id="함께 만족하는 학년이 없음",
+        ),
+        pytest.param(
+            cond("3학년 이상", "incomeBracket", "EQ", 3),
+            cond("3학년 이상", "incomeBracket", "EQ", "3"),
+            id="함께 만족하는 소득 구간이 없음",
+        ),
+    ],
+)
+def test_conditions_lowered_by_the_group_rule_with_the_same_quote_are_kept_once(first, second):
+    # 둘 다 TEXT가 되면 값이 없어져 구조와 인용문이 같다. 중복 제거가 하나만 남긴다.
+    output = make_extractor(FakeLlmClient([[first, second]]))(body_input())
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value) == ("TEXT", None)
+    assert requirement.required is True
+    assert requirement.source_quote == "3학년 이상"
+    assert output.requirements_complete is True
+
+
+def test_malformed_value_does_not_lower_a_valid_condition_and_is_left_to_the_contract_validator():
+    # PR #24 리뷰: 글자로 온 경계값("39")은 계약 검사가 거른다. 공고 단위 후처리가 이 조건 때문에
+    # 정상 조건까지 TEXT로 낮추면 둘 다 계약을 통과해 requirementsComplete가 true로 남는다.
+    conditions = [cond("3학년 이상", "age", "GTE", 30), cond("재학생", "age", "LTE", "39")]
+
+    output = make_extractor(FakeLlmClient([conditions]))(body_input())
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    assert [(r.field, r.reason) for r in checked.rejected] == [("age", "expected_value")]
+    assert [(r.operator, r.expected_value) for r in checked.requirements] == [("GTE", 30)]
+    assert checked.requirements_complete is False
+
+
+def test_conditions_lowered_by_the_group_rule_keep_their_own_quotes():
+    # 12/12 운영 33번: 대상 집단별 학년 기준이 필수 값 조건 여러 개로 나뉘어 전원 부적격이 됐다.
+    conditions = [
+        cond("3학년 이상", "grade", "GTE", 3, description="일반대 3학년 이상"),
+        cond("재학생", "grade", "GTE", 1, description="전문대 1학년 이상"),
+        GPA,
+    ]
+
+    output = make_extractor(FakeLlmClient([conditions]))(body_input())
+
+    grades = [item for item in output.requirements if item.field == "grade"]
+    assert [(item.operator, item.expected_value, item.required) for item in grades] == [
+        ("TEXT", None, True),
+        ("TEXT", None, True),
+    ]
+    assert [item.source_quote for item in grades] == ["3학년 이상", "재학생"]
+    assert [item.description for item in grades] == ["일반대 3학년 이상", "전문대 1학년 이상"]
+    # 다른 field의 조건은 그대로다.
+    (gpa,) = [item for item in output.requirements if item.field != "grade"]
+    assert (gpa.operator, gpa.expected_value) == ("GTE", 3.5)
+    assert output.requirements_complete is True
 
 
 # ---------- 중복 제거: 학년·학적·성별의 값 조건은 출처가 다르면 인용문이 달라도 합친다 ----------
@@ -1196,9 +1269,7 @@ def test_same_gpa_value_with_a_different_quote_is_kept_from_both_sources():
         ),
     ],
 )
-def test_value_only_fields_are_not_merged_when_the_condition_differs(
-    body_condition, pdf_condition
-):
+def test_value_only_fields_are_not_merged_when_the_condition_differs(body_condition, pdf_condition):
     output = run_two_sources([body_condition], [pdf_condition], refine=False)
 
     assert [r.source_quote for r in output.requirements] == [
@@ -1294,9 +1365,7 @@ def test_each_source_is_checked_against_its_own_titles():
     llm = FakeLlmClient(
         by_marker={
             "□ 지원자격": [[cond("졸업예정자", description="졸업예정자")]],
-            "2. 제외대상": [
-                [cond("졸업예정자", "enrollmentStatus", description="졸업예정자")]
-            ],
+            "2. 제외대상": [[cond("졸업예정자", "enrollmentStatus", description="졸업예정자")]],
         }
     )
     sources = [
@@ -1317,9 +1386,7 @@ def test_exclusion_item_is_kept_next_to_the_same_quote_from_the_body():
     # TEXT로 낮추므로 구조와 인용문이 본문 것과 같아진다. 뜻이 반대라 하나로 합치지 않는다.
     llm = FakeLlmClient(
         by_marker={
-            "□ 지원자격": [
-                [cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]
-            ],
+            "□ 지원자격": [[cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]],
             "2. 제외대상": [
                 [cond("재학생", "enrollmentStatus", "EQ", "ENROLLED", description="재학생")]
             ],
@@ -1342,9 +1409,7 @@ def test_exclusion_item_described_in_a_sentence_is_kept_too():
     # 모델이 설명을 이미 부정문으로 쓰면 제목을 붙이지 않는다. 그때도 제외 조건으로 알아본다.
     llm = FakeLlmClient(
         by_marker={
-            "□ 지원자격": [
-                [cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]
-            ],
+            "□ 지원자격": [[cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]],
             "2. 제외대상": [
                 [
                     cond(
