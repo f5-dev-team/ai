@@ -10,7 +10,7 @@ from src.service.api.condition_analyses import router as condition_analyses_rout
 from src.service.api.document_analyses import router as document_analyses_router
 from src.service.api.health import router as health_router
 from src.service.modules.condition_analysis.ingest import SourceIndexer
-from src.service.modules.condition_analysis.opinions import EvidenceOpinions
+from src.service.modules.condition_analysis.opinions import DailyCallLimit, EvidenceOpinions
 from src.service.modules.condition_analysis.service import ConditionAnalyzeFn, ConditionAnalyzer
 from src.service.modules.condition_analysis.setup import build_default_index
 from src.service.modules.document_analysis.analyzer import (
@@ -78,6 +78,7 @@ def build_default_app() -> FastAPI:
             config.CONDITION_LLM_MODEL,
             config.CONDITION_LLM_REASONING_EFFORT,
         ),
+        call_limit=DailyCallLimit(config.CONDITION_DAILY_LLM_CALL_LIMIT),
     )
     return create_app(
         analyze=build_default_analyzer(on_sources=indexer.submit),

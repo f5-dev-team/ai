@@ -94,6 +94,7 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 | `LLM_REASONING_EFFORT` | 기본 `none` |
 | `CONDITION_LLM_MODEL` | 조건 의견(`condition-analyses`)용 모델. 없으면 `LLM_MODEL`을 씁니다. 권장 `gpt-5.4` |
 | `CONDITION_LLM_REASONING_EFFORT` | 조건 의견용 추론 강도. 없으면 `LLM_REASONING_EFFORT`를 씁니다 |
+| `CONDITION_DAILY_LLM_CALL_LIMIT` | 조건 의견이 하루에 부를 수 있는 LLM 호출 수. 기본 `1000`. 서버 메모리에서 세고 한국 시간 자정에 다시 셉니다(재시작해도 0부터). 상한에 닿으면 남은 조건은 LLM을 부르지 않고 `NEEDS_REVIEW`와 안내 문장으로 **200** 응답합니다. 캐시에 있는 답은 그대로 줍니다 |
 | `CHROMA_DIR` | 공고 원문 색인을 저장할 폴더. 없으면 색인을 만들지 않고 `condition-analyses`는 404를 줍니다 |
 | `EMBEDDING_MODEL` | 색인과 검색에 쓰는 임베딩 모델. 기본 `text-embedding-3-small` |
 

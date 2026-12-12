@@ -9,7 +9,7 @@ import json
 import logging
 import threading
 import time
-from datetime import date
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -29,7 +29,12 @@ from src.service.modules.condition_analysis.evidence import (
     load_prompt,
 )
 from src.service.modules.condition_analysis.index import ChromaIndex
-from src.service.modules.condition_analysis.opinions import EvidenceOpinions, OpinionCache
+from src.service.modules.condition_analysis.opinions import (
+    DAILY_LIMIT_REASON,
+    DailyCallLimit,
+    EvidenceOpinions,
+    OpinionCache,
+)
 from src.service.modules.condition_analysis.schemas import (
     ConditionAnalysisRequest,
     ConditionResult,
@@ -797,6 +802,265 @@ def test_log_has_counts_but_no_texts_or_student_values(index, make_opinions, cap
         assert secret not in caplog.text
 
 
+# ---------- 하루 호출 상한 ----------
+
+KOREA = timezone(timedelta(hours=9))
+
+
+class KoreaClock:
+    """테스트가 움직이는 한국 시간."""
+
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def late_evening() -> KoreaClock:
+    return KoreaClock(datetime(2026, 12, 12, 23, 59, 30, tzinfo=KOREA))
+
+
+def limit_logs(caplog) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == OPINIONS_LOGGER and "한도 도달" in record.getMessage()
+    ]
+
+
+def test_daily_limit_allows_that_many_calls_then_refuses():
+    limit = DailyCallLimit(3, late_evening())
+
+    assert [limit.take() for _ in range(5)] == [True, True, True, False, False]
+    assert limit.calls == 3
+    assert limit.exhausted() is True
+
+
+def test_daily_limit_starts_again_at_midnight_in_korea():
+    clock = late_evening()
+    limit = DailyCallLimit(2, clock)
+    assert [limit.take(), limit.take(), limit.take()] == [True, True, False]
+
+    clock.now = datetime(2026, 12, 13, 0, 0, 0, tzinfo=KOREA)
+
+    assert limit.exhausted() is False
+    assert limit.calls == 0
+    assert limit.take() is True
+
+
+def test_daily_limit_counts_in_korea_time_not_utc():
+    # UTC로는 같은 날(12/12 15:00 전후)이지만 한국 시간으로는 날이 바뀐다.
+    clock = KoreaClock(datetime(2026, 12, 12, 14, 59, tzinfo=UTC).astimezone(KOREA))
+    limit = DailyCallLimit(1, clock)
+    assert [limit.take(), limit.take()] == [True, False]
+
+    clock.now = datetime(2026, 12, 12, 15, 0, tzinfo=UTC).astimezone(KOREA)
+
+    assert limit.take() is True
+
+
+@pytest.mark.parametrize("configured", [0, -3])
+def test_daily_limit_of_zero_or_less_never_allows_a_call(configured):
+    limit = DailyCallLimit(configured, late_evening())
+
+    assert limit.exhausted() is True
+    assert limit.take() is False
+    assert limit.calls == 0
+
+
+def test_daily_limit_is_not_passed_when_many_threads_take_at_once():
+    limit = DailyCallLimit(20, late_evening())
+    taken: list[bool] = []
+    start = threading.Barrier(50)
+
+    def take() -> None:
+        start.wait(timeout=WAIT_SECONDS)
+        taken.append(limit.take())
+
+    threads = [threading.Thread(target=take) for _ in range(50)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=WAIT_SECONDS)
+
+    assert taken.count(True) == 20
+    assert limit.calls == 20
+
+
+def test_reaching_the_limit_is_logged_once_a_day_with_the_time_and_the_count(caplog):
+    caplog.set_level(logging.INFO)
+    clock = late_evening()
+    limit = DailyCallLimit(2, clock)
+
+    for _ in range(4):
+        limit.take()
+    limit.exhausted()
+
+    [record] = limit_logs(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        "조건 의견 하루 LLM 호출 한도 도달 date=2026-12-12 reachedAt=23:59:30 calls=2 limit=2"
+    )
+
+    clock.now = datetime(2026, 12, 13, 9, 5, 7, tzinfo=KOREA)
+    for _ in range(3):
+        limit.take()
+
+    assert [record.getMessage() for record in limit_logs(caplog)][1:] == [
+        "조건 의견 하루 LLM 호출 한도 도달 date=2026-12-13 reachedAt=09:05:07 calls=2 limit=2"
+    ]
+
+
+def test_conditions_past_the_limit_get_the_fixed_reason_without_an_llm_call(index, make_opinions):
+    llm = good_llm()
+    request = make_request()
+
+    response = post(
+        index, make_opinions(llm, call_limit=DailyCallLimit(1, late_evening())), request
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(llm.calls) == 1
+    limited = [r for r in response.json()["results"] if r["reason"] == DAILY_LIMIT_REASON]
+    answered = [r for r in response.json()["results"] if r["reason"] != DAILY_LIMIT_REASON]
+    assert [(r["status"], r["evidence"]) for r in limited] == [("NEEDS_REVIEW", [])]
+    assert [r["reason"] for r in answered] in ([INCOME_REASON], [RECOMMEND_REASON])
+    assert answered[0]["evidence"]
+    assert DAILY_LIMIT_REASON == "오늘 AI 의견 생성 한도에 도달했어요. 원문을 직접 확인해 주세요."
+    assert_backend_accepts(request, response)
+
+
+def test_every_condition_past_the_limit_is_200_not_503(index, make_opinions, embedder):
+    llm = good_llm()
+    request = make_request()
+
+    response = post(
+        index, make_opinions(llm, call_limit=DailyCallLimit(0, late_evening())), request
+    )
+
+    assert response.status_code == 200, response.text
+    assert [(r["status"], r["reason"], r["evidence"]) for r in response.json()["results"]] == [
+        ("NEEDS_REVIEW", DAILY_LIMIT_REASON, []),
+        ("NEEDS_REVIEW", DAILY_LIMIT_REASON, []),
+    ]
+    # LLM도, 조각을 찾는 임베딩도 부르지 않는다.
+    assert llm.calls == []
+    assert embedder.calls == []
+    assert_backend_accepts(request, response)
+
+
+def test_limited_results_are_not_cached_and_are_asked_again_the_next_day(index, make_opinions):
+    llm = good_llm()
+    clock = late_evening()
+    opinions = make_opinions(llm, call_limit=DailyCallLimit(2, clock))
+    other_student = make_request(studentProfile=BRACKET_3)
+    post(index, opinions, make_request())
+    assert len(llm.calls) == 2
+
+    same_day = post(index, opinions, other_student)
+    clock.now = datetime(2026, 12, 13, 0, 0, 1, tzinfo=KOREA)
+    next_day = post(index, opinions, other_student)
+
+    assert {r["reason"] for r in same_day.json()["results"]} == {DAILY_LIMIT_REASON}
+    assert next_day.status_code == 200
+    assert {r["reason"] for r in next_day.json()["results"]} == {INCOME_REASON, RECOMMEND_REASON}
+    assert len(llm.calls) == 4
+
+
+def test_condition_limited_in_the_middle_of_a_request_is_asked_again_the_next_day(
+    index, make_opinions
+):
+    llm = good_llm()
+    clock = late_evening()
+    opinions = make_opinions(llm, call_limit=DailyCallLimit(1, clock))
+    first = post(index, opinions, make_request())
+    assert DAILY_LIMIT_REASON in {r["reason"] for r in first.json()["results"]}
+
+    clock.now = datetime(2026, 12, 13, 0, 0, 1, tzinfo=KOREA)
+    next_day = post(index, opinions, make_request())
+
+    # 답을 받은 조건은 캐시에서 오고, 상한에 걸렸던 조건만 다시 묻는다.
+    assert {r["reason"] for r in next_day.json()["results"]} == {INCOME_REASON, RECOMMEND_REASON}
+    assert len(llm.calls) == 2
+
+
+def test_cached_answers_are_served_after_the_limit_is_reached(index, make_opinions, embedder):
+    llm = good_llm()
+    opinions = make_opinions(llm, call_limit=DailyCallLimit(2, late_evening()))
+    first = post(index, opinions, make_request())
+    embedder.calls.clear()
+
+    again = post(index, opinions, make_request())
+
+    assert again.status_code == 200
+    assert again.json() == first.json()
+    assert {r["reason"] for r in again.json()["results"]} == {INCOME_REASON, RECOMMEND_REASON}
+    assert len(llm.calls) == 2
+    assert embedder.calls == []
+
+
+def test_only_the_conditions_missing_from_the_cache_hit_the_limit(index, make_opinions):
+    llm = good_llm()
+    opinions = make_opinions(llm, call_limit=DailyCallLimit(1, late_evening()))
+    one_condition = make_request()
+    one_condition["conditions"] = one_condition["conditions"][:1]
+    post(index, opinions, one_condition)
+
+    response = post(index, opinions, make_request())
+
+    results = by_id(response)
+    assert response.status_code == 200
+    assert results["58211"]["reason"] == INCOME_REASON
+    assert results["58212"]["reason"] == DAILY_LIMIT_REASON
+    assert len(llm.calls) == 1
+
+
+def test_failed_calls_count_toward_the_limit(index, make_opinions):
+    llm = FakeLlmClient([llm_error(LlmErrorKind.TIMEOUT)])
+    opinions = make_opinions(llm, call_limit=DailyCallLimit(2, late_evening()))
+
+    failed = post(index, opinions, make_request())
+    after = post(index, opinions, make_request())
+
+    # 부른 호출이 전부 실패하면 503, 상한에 닿은 뒤에는 부르지 않고 200이다.
+    assert failed.status_code == 503
+    assert after.status_code == 200
+    assert {r["reason"] for r in after.json()["results"]} == {DAILY_LIMIT_REASON}
+    assert len(llm.calls) == 2
+
+
+def test_no_limit_is_applied_when_none_is_given(index, make_opinions):
+    llm = good_llm()
+    opinions = make_opinions(llm)
+
+    for bracket in ("1", "2", "3"):
+        profile = {"incomeAssessment": {**BRACKET_3["incomeAssessment"], "bracket": bracket}}
+        response = post(index, opinions, make_request(studentProfile=profile))
+        assert DAILY_LIMIT_REASON not in {r["reason"] for r in response.json()["results"]}
+
+    assert len(llm.calls) == 6
+
+
+def test_log_counts_the_limited_conditions_and_names_no_text(index, make_opinions, caplog):
+    caplog.set_level(logging.INFO)
+    opinions = make_opinions(good_llm(), call_limit=DailyCallLimit(1, late_evening()))
+
+    post(index, opinions, make_request(studentProfile=BRACKET_3))
+    post(index, opinions, make_request())
+
+    messages = [r.getMessage() for r in caplog.records if r.name == OPINIONS_LOGGER]
+    opinion_lines = [
+        message for message in messages if message.startswith("조건 의견 scholarshipId")
+    ]
+    assert "cached=0 llmCalls=1 answered=1 unfinished=0 limited=1" in opinion_lines[0]
+    assert "cached=0 llmCalls=0 answered=0 unfinished=0 limited=2" in opinion_lines[1]
+    assert len(limit_logs(caplog)) == 1
+    for message in messages:
+        for secret in (INCOME, RECOMMEND, DAILY_LIMIT_REASON, "CALCULATED", "incomeAssessment"):
+            assert secret not in message
+
+
 # ---------- 서버 조립 ----------
 
 
@@ -808,6 +1072,12 @@ def test_default_app_answers_with_evidence_after_document_analysis(monkeypatch, 
     monkeypatch.setattr(config, "LLM_MODEL", "extraction-model")
     monkeypatch.setattr(config, "CONDITION_LLM_MODEL", "opinion-model")
     monkeypatch.setattr(config, "CONDITION_LLM_REASONING_EFFORT", "low")
+    monkeypatch.setattr(config, "CONDITION_DAILY_LLM_CALL_LIMIT", 77)
+    limits = []
+    real_limit = main.DailyCallLimit
+    monkeypatch.setattr(
+        main, "DailyCallLimit", lambda limit: limits.append(limit) or real_limit(limit)
+    )
     built = []
     monkeypatch.setattr(setup, "OpenAiEmbedder", lambda model: FakeEmbedder(model=model))
 
@@ -856,3 +1126,5 @@ def test_default_app_answers_with_evidence_after_document_analysis(monkeypatch, 
     assert stopped == [True]
     # 조건 의견은 따로 정한 모델 설정을 쓴다.
     assert built == [("openai", "opinion-model", "low")]
+    # 하루 호출 상한은 설정값으로 만든다.
+    assert limits == [77]

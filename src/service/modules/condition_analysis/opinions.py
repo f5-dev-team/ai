@@ -13,6 +13,9 @@ NEEDS_REVIEW)과 이유, 근거 구절을 낸다. Backend는 그 의견으로 �
   쓴다. LLM이 정상으로 답한 결과만 넣는다. 오류, 시간 초과, 쓸 수 없는 출력은 넣지 않는다.
   서버 메모리에만 두고, 서버를 다시 켜면 비워진다.
 - 재시도하지 않는다. 시간 예산이 짧다.
+- 하루 호출 상한: LLM 호출 수를 서버 메모리에서 세고 한국 시간 자정에 다시 센다. 상한에 닿으면
+  남은 조건은 LLM을 부르지 않고 "확인 필요"와 안내 문장으로 채운다. 이 결과는 캐시에 넣지 않는다.
+  캐시에 있는 답은 상한과 상관없이 준다.
 
 로그에는 수, 시간, 토큰 수, 오류의 종류만 남긴다. 학생 정보, 조건 설명, 공고 글은 남기지 않는다.
 """
@@ -64,12 +67,93 @@ MIN_CALL_SECONDS = 0.5
 MAX_CONCURRENT_CALLS = 8
 # 캐시에 두는 결과의 최대 수. 넘으면 오래 안 쓴 것부터 버린다.
 CACHE_ENTRIES = 5000
+# 하루 호출 상한에 닿은 뒤의 조건에 넣는 이유. 화면에 그대로 보이는 문장이다.
+DAILY_LIMIT_REASON = "오늘 AI 의견 생성 한도에 도달했어요. 원문을 직접 확인해 주세요."
 
 _KOREA = timezone(timedelta(hours=9))
 
 
+def now_in_korea() -> datetime:
+    return datetime.now(_KOREA)
+
+
 def today_in_korea() -> date:
-    return datetime.now(_KOREA).date()
+    return now_in_korea().date()
+
+
+class DailyCallLimit:
+    """하루에 부를 수 있는 LLM 호출 수. 여러 스레드가 함께 쓴다.
+
+    서버 메모리에서 세고 한국 시간 자정에 다시 0부터 센다. 서버를 다시 켜도 0부터 센다.
+    실패한 호출도 센다(불렀으면 비용이 들 수 있다).
+    """
+
+    def __init__(self, limit: int, now: Callable[[], datetime] = now_in_korea) -> None:
+        self._limit = max(limit, 0)
+        self._now = now
+        self._lock = threading.Lock()
+        self._day: date | None = None
+        self._calls = 0
+        self._reported = False
+
+    def take(self) -> bool:
+        """호출 하나를 쓴다. 오늘 남은 호출이 없으면 False."""
+        with self._lock:
+            now = self._turn_the_day()
+            if self._calls >= self._limit:
+                self._report(now)
+                return False
+            self._calls += 1
+            if self._calls >= self._limit:
+                self._report(now)
+            return True
+
+    def exhausted(self) -> bool:
+        """오늘 남은 호출이 없는지. 호출을 쓰지 않는다."""
+        with self._lock:
+            now = self._turn_the_day()
+            if self._calls < self._limit:
+                return False
+            self._report(now)
+            return True
+
+    @property
+    def calls(self) -> int:
+        """오늘 쓴 호출 수."""
+        with self._lock:
+            self._turn_the_day()
+            return self._calls
+
+    def _turn_the_day(self) -> datetime:
+        now = self._now()
+        if now.date() != self._day:
+            self._day = now.date()
+            self._calls = 0
+            self._reported = False
+        return now
+
+    def _report(self, now: datetime) -> None:
+        """상한에 닿은 것을 하루에 한 번만 남긴다."""
+        if self._reported:
+            return
+        self._reported = True
+        logger.warning(
+            "조건 의견 하루 LLM 호출 한도 도달 date=%s reachedAt=%s calls=%d limit=%d",
+            now.date().isoformat(),
+            now.strftime("%H:%M:%S"),
+            self._calls,
+            self._limit,
+        )
+
+
+def limit_result(condition_id: str) -> ConditionResult:
+    """하루 호출 상한에 닿아 LLM을 부르지 않은 조건의 결과."""
+    return ConditionResult(
+        condition_id=condition_id,
+        status=ConditionStatus.NEEDS_REVIEW,
+        reason=DAILY_LIMIT_REASON,
+        evidence=[],
+    )
 
 
 class OpinionCache:
@@ -112,6 +196,8 @@ class _Outcome:
     dropped: Counter[str] = field(default_factory=Counter)
     # LLM은 MET·NOT_MET을 냈지만 코드가 확인 필요로 내렸는지
     downgraded: bool = False
+    # 하루 호출 상한에 닿아 LLM을 부르지 않았는지
+    limited: bool = False
 
 
 class EvidenceOpinions:
@@ -126,11 +212,14 @@ class EvidenceOpinions:
         budget_seconds: float = REQUEST_BUDGET_SECONDS,
         cache: OpinionCache | None = None,
         today: Callable[[], date] = today_in_korea,
+        call_limit: DailyCallLimit | None = None,
     ) -> None:
+        """call_limit이 없으면 호출 수를 제한하지 않는다."""
         self._source = source
         self._llm = llm
         self._clock = clock
         self._today = today
+        self._call_limit = call_limit
         self._budget_seconds = budget_seconds
         self._cache = cache if cache is not None else OpinionCache()
         self._executor = ThreadPoolExecutor(
@@ -156,6 +245,14 @@ class EvidenceOpinions:
             else:
                 waiting.append((condition, key))
         cached_count = len(results)
+
+        limited = 0
+        if waiting and self._call_limit is not None and self._call_limit.exhausted():
+            # 오늘 호출을 다 썼으면 조각도 찾지 않는다(임베딩 호출도 하지 않는다).
+            for condition, _ in waiting:
+                results[condition.condition_id] = limit_result(condition.condition_id)
+            limited = len(waiting)
+            waiting = []
 
         outcomes: list[_Outcome] = []
         unfinished = 0
@@ -193,17 +290,20 @@ class EvidenceOpinions:
         for outcome in outcomes:
             dropped.update(outcome.dropped)
         statuses = Counter(result.status for result in results.values())
+        limited += sum(1 for outcome in outcomes if outcome.limited)
         logger.info(
             "조건 의견 scholarshipId=%s version=%s conditions=%d cached=%d llmCalls=%d "
-            "answered=%d unfinished=%d errors=%s met=%d notMet=%d needsReview=%d downgraded=%d "
+            "answered=%d unfinished=%d limited=%d errors=%s met=%d notMet=%d needsReview=%d "
+            "downgraded=%d "
             "droppedQuotes=%s inputTokens=%d outputTokens=%d seconds=%.3f model=%s prompt=%s",
             request.scholarship_id,
             request.scholarship_version,
             len(request.conditions),
             cached_count,
             sum(1 for outcome in outcomes if outcome.called),
-            len(results) - cached_count,
+            sum(1 for outcome in outcomes if outcome.result is not None and not outcome.limited),
             unfinished,
+            limited,
             _counts(errors),
             statuses[ConditionStatus.MET],
             statuses[ConditionStatus.NOT_MET],
@@ -231,6 +331,9 @@ class EvidenceOpinions:
         remaining = deadline - self._clock()
         if remaining < MIN_CALL_SECONDS:
             return _Outcome(None, "no_time")
+        if self._call_limit is not None and not self._call_limit.take():
+            # 캐시에 넣지 않는다. 날이 바뀌면 다시 묻는다.
+            return _Outcome(limit_result(condition.condition_id), limited=True)
         try:
             response = self._llm.complete(
                 system=load_prompt(),
