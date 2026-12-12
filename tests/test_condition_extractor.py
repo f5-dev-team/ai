@@ -923,7 +923,8 @@ def test_same_condition_from_body_and_attachment_keeps_the_body_one():
     assert output.requirements_complete is True
 
 
-def test_same_structure_with_a_different_quote_is_kept_from_both_sources():
+def test_same_grade_value_with_a_different_quote_keeps_only_the_body_one():
+    # 학년·학적·성별의 값 조건은 Backend가 값만 비교한다. 인용문이 달라도 같은 조건이다.
     llm = FakeLlmClient(
         by_marker={
             "지원 자격:": [[GRADE]],
@@ -935,8 +936,9 @@ def test_same_structure_with_a_different_quote_is_kept_from_both_sources():
 
     assert [(r.source_quote, r.source_location) for r in output.requirements] == [
         ("3학년 이상", None),
-        ("지원 자격 3학년 이상", SourceLocation(document_id="3001", page=1, section=None)),
     ]
+    # 중복 제거는 "빠진 조건"으로 세지 않는다.
+    assert output.requirements_complete is True
 
 
 QUALIFIED = (
@@ -1025,6 +1027,184 @@ def test_duplicate_rule(first, second, kept):
 
     assert len(output.requirements) == kept
     assert output.requirements[0].source_quote == first["sourceQuote"]
+
+
+# ---------- 중복 제거: 학년·학적·성별의 값 조건은 출처가 다르면 인용문이 달라도 합친다 ----------
+
+TARGET_BODY = "모집 대상: 3학년 이상 재학생 / 여학생 / 평점 4.5 만점 기준 3.5 이상"
+TARGET_PDF = (
+    "선발 기준: 3학년부터 지원 가능, 현재 재학 중인 자, 여자 대학생, 4.5 만점 기준 3.5 이상"
+)
+TARGET_HWP = "제출 안내: 3학년, 4학년 대상"
+PDF_LOCATION = SourceLocation(document_id="3001", page=1, section=None)
+
+
+def run_two_sources(body_conditions, pdf_conditions, *, body_first=True, **options):
+    llm = FakeLlmClient(by_marker={"모집 대상:": [body_conditions], "선발 기준:": [pdf_conditions]})
+    sources = [body_source(TARGET_BODY), pdf_source("3001", [TARGET_PDF])]
+    if not body_first:
+        sources.reverse()
+    return make_extractor(llm, **options)(make_input(*sources))
+
+
+@pytest.mark.parametrize(
+    ("body_condition", "pdf_condition"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능", "grade", "GTE", 3),
+            id="grade",
+        ),
+        pytest.param(
+            cond("재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+            cond("현재 재학 중인 자", "enrollmentStatus", "EQ", "ENROLLED"),
+            id="enrollmentStatus",
+        ),
+        pytest.param(
+            cond("여학생", "gender", "EQ", "FEMALE"),
+            cond("여자 대학생", "gender", "EQ", "FEMALE"),
+            id="gender",
+        ),
+    ],
+)
+@pytest.mark.parametrize("body_first", [True, False], ids=["본문 먼저", "첨부 먼저"])
+def test_same_value_from_body_and_attachment_keeps_the_body_one(
+    body_condition, pdf_condition, body_first
+):
+    output = run_two_sources([body_condition], [pdf_condition], body_first=body_first)
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        (body_condition["sourceQuote"], None)
+    ]
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, {"3001"}).rejected == []
+
+
+def test_same_value_from_two_attachments_keeps_the_first_one():
+    llm = FakeLlmClient(
+        by_marker={
+            "선발 기준:": [[cond("3학년부터 지원 가능", "grade", "IN", [3, 4])]],
+            "제출 안내:": [[cond("3학년, 4학년 대상", "grade", "IN", [4, 3])]],
+        }
+    )
+    sources = [pdf_source("3001", [TARGET_PDF]), hwp_source("3002", TARGET_HWP)]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("3학년부터 지원 가능", PDF_LOCATION)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "from_body"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상 재학생", "grade", "GTE", 3),
+            True,
+            id="본문 안의 grade",
+        ),
+        pytest.param(
+            cond("재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+            cond("3학년 이상 재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+            True,
+            id="본문 안의 enrollmentStatus",
+        ),
+        pytest.param(
+            cond("여자 대학생", "gender", "EQ", "FEMALE"),
+            cond("현재 재학 중인 자, 여자 대학생", "gender", "EQ", "FEMALE"),
+            False,
+            id="첨부 안의 gender",
+        ),
+    ],
+)
+def test_same_value_with_a_different_quote_in_one_source_is_kept_twice(first, second, from_body):
+    # 한 문서 안에서 인용문이 다르면 대상 집단·학기 같은 단서가 다른 조건일 수 있다.
+    conditions = [first, second]
+    body, attachment = (conditions, []) if from_body else ([], conditions)
+
+    output = run_two_sources(body, attachment, refine=False)
+
+    assert [r.source_quote for r in output.requirements] == [
+        first["sourceQuote"],
+        second["sourceQuote"],
+    ]
+
+
+@pytest.mark.parametrize("body_first", [True, False], ids=["본문 먼저", "첨부 먼저"])
+def test_every_same_value_from_the_attachment_is_merged_into_the_body_ones(body_first):
+    # 본문의 두 조건은 서로 합치지 않는다. 첨부의 두 조건은 본문에 같은 값이 있어서 모두 빠진다.
+    output = run_two_sources(
+        [cond("3학년 이상", "grade", "GTE", 3), cond("3학년 이상 재학생", "grade", "GTE", 3)],
+        [
+            cond("3학년부터 지원 가능", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능, 현재 재학 중인 자", "grade", "GTE", 3),
+        ],
+        body_first=body_first,
+        refine=False,
+    )
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("3학년 이상", None),
+        ("3학년 이상 재학생", None),
+    ]
+
+
+def test_same_grade_value_with_a_different_required_is_kept_from_both_sources():
+    output = run_two_sources(
+        [cond("3학년 이상", "grade", "GTE", 3)],
+        [cond("3학년부터 지원 가능", "grade", "GTE", 3, required=False)],
+    )
+
+    assert [(r.source_quote, r.required) for r in output.requirements] == [
+        ("3학년 이상", True),
+        ("3학년부터 지원 가능", False),
+    ]
+
+
+def test_same_gpa_value_with_a_different_quote_is_kept_from_both_sources():
+    # 학점·소득·거주지 같은 다른 field는 학기·기간 단서가 인용문에만 있어서 인용문까지 본다.
+    output = run_two_sources(
+        [cond("평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5)],
+        [cond("4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5)],
+    )
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("평점 4.5 만점 기준 3.5 이상", None),
+        ("4.5 만점 기준 3.5 이상", PDF_LOCATION),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body_condition", "pdf_condition"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능", "grade", "GTE", 4),
+            id="값 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능", "grade", "EQ", 3),
+            id="operator 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상 재학생", "enrollmentStatus"),
+            cond("현재 재학 중인 자", "enrollmentStatus"),
+            id="TEXT는 인용문이 내용이다",
+        ),
+    ],
+)
+def test_value_only_fields_are_not_merged_when_the_condition_differs(
+    body_condition, pdf_condition
+):
+    output = run_two_sources([body_condition], [pdf_condition], refine=False)
+
+    assert [r.source_quote for r in output.requirements] == [
+        body_condition["sourceQuote"],
+        pdf_condition["sourceQuote"],
+    ]
 
 
 RULE_EXAMPLES = [

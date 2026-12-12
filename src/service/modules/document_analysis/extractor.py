@@ -97,6 +97,8 @@ AGE_FIELD = "age"
 # 최대 나이(age LTE)가 이 값 이하이면 값 조건으로 내지 않는다.
 MAX_CHILD_AGE_LIMIT = 18
 _ASCII_DIGITS = re.compile(r"[0-9]+")
+# Backend가 값만 비교해서 판정하는 field. 값 조건이면 인용문이 달라도 같은 조건으로 본다.
+VALUE_ONLY_FIELDS = frozenset({"grade", "enrollmentStatus", "gender"})
 
 
 class ConditionExtractionError(Exception):
@@ -661,22 +663,68 @@ def _format_priorities(requirements: list[Requirement]) -> str:
 
 
 def _remove_duplicates(requirements: list[Requirement]) -> list[Requirement]:
-    """구조와 인용문이 모두 같은 조건은 앞의 것(본문 우선)만 남긴다."""
-    seen: set[tuple[object, ...]] = set()
-    unique: list[Requirement] = []
-    for requirement in requirements:
+    """같은 조건은 하나만 남긴다. 남은 조건의 순서는 바꾸지 않는다.
+
+    1단계: 구조와 인용문이 모두 같은 조건(_duplicate_key)은 하나만 남긴다.
+    2단계: 학년·학적·성별의 값 조건은 여러 출처에서 나왔으면 인용문이 달라도 한 출처의 것만
+    남긴다(_value_only_key). 같은 출처 안에서는 1단계까지만 한다. 한 문서 안에서 인용문이 다르면
+    대상 집단이나 학기 같은 단서가 다른 조건일 수 있다.
+
+    남기는 쪽은 두 단계 모두 본문이다. 본문 인용문은 공고 화면에서 바로 찾아볼 수 있고,
+    첨부 인용문은 파일을 열어야 확인된다. 본문에 없으면 먼저 나온 첨부의 것을 남긴다.
+    어느 첨부가 더 나은 근거인지 가릴 기준이 없어서, 실행마다 결과가 같도록 순서로 정했다.
+    """
+    chosen: dict[tuple[object, ...], int] = {}
+    for position, requirement in enumerate(requirements):
         key = _duplicate_key(requirement)
-        if key in seen:
+        current = chosen.get(key)
+        if current is None or (
+            _source_of(requirements[current]) is not None and _source_of(requirement) is None
+        ):
+            # 출처는 본문, 첨부 순서로 오므로 보통은 앞의 것이 본문이다.
+            # 순서가 달라도 본문을 남긴다.
+            chosen[key] = position
+    unique = [requirements[position] for position in sorted(chosen.values())]
+
+    kept_source: dict[tuple[object, ...], str | None] = {}
+    for requirement in unique:
+        key = _value_only_key(requirement)
+        if key is None:
             continue
-        seen.add(key)
-        unique.append(requirement)
-    return unique
+        source = _source_of(requirement)
+        if key not in kept_source or (kept_source[key] is not None and source is None):
+            kept_source[key] = source
+    return [
+        requirement
+        for requirement in unique
+        if (key := _value_only_key(requirement)) is None
+        or _source_of(requirement) == kept_source[key]
+    ]
+
+
+def _source_of(requirement: Requirement) -> str | None:
+    """조건이 나온 출처. 본문이면 None, 첨부면 그 문서의 documentId."""
+    location = requirement.source_location
+    return None if location is None else location.document_id
 
 
 def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
     # 연도·학기("2026년 1학기"), 거주 기간("2년 이상")처럼 값에 담기지 않는 단서는 인용문에만 있다.
     # 그래서 operator와 관계없이 인용문(공백을 정리한 것)까지 같아야 같은 조건으로 본다.
     # 같은 조건이 두 번 남는 것은 판정에 영향이 없지만, 다른 조건을 잃으면 학생이 놓친다.
+    return (*_structure_key(requirement), requirement.source_quote)
+
+
+def _value_only_key(requirement: Requirement) -> tuple[object, ...] | None:
+    # 학년·학적·성별의 값 조건은 Backend가 값만 비교해서 판정하므로 값이 같으면 판정도 같다.
+    # 본문과 첨부는 표현이 달라 인용문이 다르고, 그대로 두면 화면에 같은 조건이 두 번 보인다.
+    # TEXT 조건은 값이 없고 인용문이 곧 내용이라 여기에 넣지 않는다.
+    if requirement.field not in VALUE_ONLY_FIELDS or requirement.operator == "TEXT":
+        return None
+    return _structure_key(requirement)
+
+
+def _structure_key(requirement: Requirement) -> tuple[object, ...]:
     value = requirement.expected_value
     if type(value) is list:
         # ["ENROLLED", "ON_LEAVE"]와 ["ON_LEAVE", "ENROLLED"]는 같은 조건이다.
@@ -690,7 +738,6 @@ def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
         requirement.required,
         value_key,
         json.dumps(requirement.gpa_scale),
-        requirement.source_quote,
     )
 
 
