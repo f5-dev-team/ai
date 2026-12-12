@@ -12,6 +12,8 @@
 
 chunk의 text는 원문에서 잘라 낸 그대로다(공백만 정리). 제목 같은 글을 덧붙이지 않는다. 덧붙이면
 원문에 없는 구절이 인용문 대조를 통과할 수 있다. 그 chunk가 속한 제목은 heading에 따로 둔다.
+chunk 사이에 원문에 있던 글(공백, 줄바꿈, 또는 없음)은 gap에 둔다. 이웃 chunk를 이을 때 이 값을
+쓰면 원문과 같은 글이 된다.
 
 순수 함수만 둔다. 로그를 남기지 않고 입력을 고치지 않는다.
 """
@@ -21,7 +23,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from src.service.modules.document_analysis.period_label import split_into_items
-from src.service.modules.document_analysis.sources import SourceDocument, normalize_whitespace
+from src.service.modules.document_analysis.sources import SourceDocument, collapse_whitespace
 
 # 이 길이를 넘기기 전에 chunk를 끊는다(글자 수).
 TARGET_CHARS = 700
@@ -35,6 +37,10 @@ HEADING_CHARS = 80
 # 줄바꿈과 표지 없는 글은 목록의 층을 알려 주지 않는다.
 _PLAIN_KINDS = frozenset({"nl", "head"})
 _SENTENCE_END = re.compile(r"(?<=[.!?。])\s+|(?<=다\.)\s*")
+# 줄을 나누는 문자. Backend의 공백 규칙이 공백으로 보는 문자 가운데서만 고른다.
+# str.splitlines()는 \x1c~\x1e와 \x85에서도 줄을 나누는데, Backend는 이 문자들을 그대로 둔다.
+# 거기서 줄을 나누면 원문에 없는 공백이 생겨, Backend가 받지 않는 구절이 대조를 통과한다.
+_LINE_BREAK = re.compile("[\n\r\x0b\f\u2028\u2029]+")
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,10 @@ class Chunk:
     text: str
     # 이 chunk가 속한 바깥 목록 항목의 첫머리. 없으면 빈 문자열
     heading: str = ""
+    # 원문에서 바로 앞 chunk의 끝과 이 chunk의 시작 사이에 있던 글. 공백이나 줄바꿈이고, 낱말
+    # 안에서 잘렸으면 빈 문자열이다. 그 출처·페이지의 첫 chunk도 빈 문자열이다.
+    # None이면 모른다(이 값을 저장하기 전에 만든 색인). 그런 chunk는 이웃과 잇지 않는다.
+    gap: str | None = None
 
 
 def split_sources(sources: Iterable[SourceDocument]) -> list[Chunk]:
@@ -62,15 +72,27 @@ def split_sources(sources: Iterable[SourceDocument]) -> list[Chunk]:
             # 본문은 페이지가 없다. 첨부도 페이지를 모르면 None이다.
             page = page_number if source.document_id is not None else None
             # 페이지 끝의 제목은 다음 페이지로 이어진다.
-            pieces, heading = _split_page(text, top_kind, heading)
-            for piece, piece_heading in pieces:
-                chunks.append(Chunk(source.document_id, page, len(chunks), piece, piece_heading))
+            ranges, heading = _split_page(text, top_kind, heading)
+            previous_end: int | None = None
+            for start, end, piece_heading in ranges:
+                # 앞 chunk와의 사이에 있던 글을 그대로 적어 둔다. 이을 때 추측하지 않으려는 것이다.
+                gap = "" if previous_end is None else text[previous_end:start]
+                chunks.append(
+                    Chunk(
+                        source.document_id, page, len(chunks), text[start:end], piece_heading, gap
+                    )
+                )
+                previous_end = end
     return chunks
 
 
 def _line_text(text: str) -> str:
-    """줄바꿈은 남기고 줄 안의 공백만 정리한다. 빈 줄은 뺀다."""
-    lines = (normalize_whitespace(line) for line in text.splitlines())
+    """줄바꿈은 남기고 줄 안의 공백만 정리한다. 빈 줄은 뺀다.
+
+    줄 나누기와 공백 정리 모두 Backend가 공백으로 보는 문자만 건드린다. 그래야 여기서 만든 글을
+    Backend 규칙으로 정리한 것이 원문을 Backend 규칙으로 정리한 것과 같다.
+    """
+    lines = (collapse_whitespace(line).strip(" ") for line in _LINE_BREAK.split(text))
     return "\n".join(line for line in lines if line)
 
 
@@ -83,16 +105,28 @@ def _top_kind(texts: Iterable[str]) -> str | None:
     return None
 
 
-def _split_page(text: str, top_kind: str | None, heading: str) -> tuple[list[tuple[str, str]], str]:
-    """페이지 하나를 (chunk 글, 제목) 목록으로 나눈다. 이 페이지가 끝났을 때의 제목도 돌려준다.
+def _trimmed(text: str, start: int, end: int) -> tuple[int, int]:
+    """범위의 앞뒤 공백을 뺀 범위. text[start:end].strip()이 원문의 어디인지 알려 준다."""
+    while start < end and text[start].isspace():
+        start += 1
+    while end > start and text[end - 1].isspace():
+        end -= 1
+    return start, end
 
-    heading은 앞 페이지에서 이어진 제목이다.
+
+def _split_page(
+    text: str, top_kind: str | None, heading: str
+) -> tuple[list[tuple[int, int, str]], str]:
+    """페이지 하나를 (시작, 끝, 제목) 목록으로 나눈다. 이 페이지가 끝났을 때의 제목도 돌려준다.
+
+    시작과 끝은 text 안의 위치이고, chunk의 글은 text[시작:끝]이다. heading은 앞 페이지에서
+    이어진 제목이다.
 
     chunk는 이어진 항목들의 처음부터 끝까지를 원문에서 그대로 잘라 낸 것이다. 항목을 따로 잘라 다시
     이어 붙이지 않는다. "자격①재학생"처럼 항목 사이에 공백이 없는 글에 공백이 끼어들면, 그 자리에
     걸친 구절이 원문과 달라진다.
     """
-    pieces: list[tuple[str, str]] = []
+    pieces: list[tuple[int, int, str]] = []
     # 지금 담고 있는 chunk의 범위와 제목. 비어 있으면 chunk_start가 None이다.
     chunk_start: int | None = None
     chunk_end = 0
@@ -101,13 +135,14 @@ def _split_page(text: str, top_kind: str | None, heading: str) -> tuple[list[tup
     def flush() -> None:
         nonlocal chunk_start
         if chunk_start is not None:
-            piece = text[chunk_start:chunk_end].strip()
-            if piece:
-                pieces.append((piece, chunk_heading))
+            piece_start, piece_end = _trimmed(text, chunk_start, chunk_end)
+            if piece_start < piece_end:
+                pieces.append((piece_start, piece_end, chunk_heading))
         chunk_start = None
 
     for start, end, kind in split_into_items(text):
-        item = text[start:end].strip()
+        item_start, item_end = _trimmed(text, start, end)
+        item = text[item_start:item_end]
         if not item:
             continue
         is_top = kind == top_kind
@@ -120,7 +155,10 @@ def _split_page(text: str, top_kind: str | None, heading: str) -> tuple[list[tup
             heading = _heading_of(item)
         if len(item) > MAX_CHARS:
             flush()
-            pieces.extend((part, heading) for part in _split_long(item))
+            pieces.extend(
+                (part_start, part_end, heading)
+                for part_start, part_end in _split_long(text, item_start, item_end)
+            )
             continue
         if chunk_start is None:
             chunk_start = start
@@ -135,18 +173,19 @@ def _heading_of(item: str) -> str:
     return first_line[:HEADING_CHARS]
 
 
-def _split_long(text: str) -> list[str]:
-    """MAX_CHARS보다 긴 항목을 자른다. 문장 끝, 없으면 공백, 그것도 없으면 글자 수로 자른다."""
-    parts: list[str] = []
-    rest = text
-    while len(rest) > MAX_CHARS:
-        window = rest[:MAX_CHARS]
+def _split_long(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """MAX_CHARS보다 긴 항목 text[start:end]를 자른 범위들.
+
+    문장 끝, 없으면 공백, 그것도 없으면 글자 수로 자른다.
+    """
+    parts: list[tuple[int, int]] = []
+    while end - start > MAX_CHARS:
+        window = text[start : start + MAX_CHARS]
         cut = max((found.end() for found in _SENTENCE_END.finditer(window)), default=0)
         if cut < MAX_CHARS // 2:
             space = max(window.rfind(" "), window.rfind("\n"))
             cut = space + 1 if space >= MAX_CHARS // 2 else MAX_CHARS
-        parts.append(rest[:cut].strip())
-        rest = rest[cut:]
-    if rest.strip():
-        parts.append(rest.strip())
-    return [part for part in parts if part]
+        parts.append(_trimmed(text, start, start + cut))
+        start += cut
+    parts.append(_trimmed(text, start, end))
+    return [(part_start, part_end) for part_start, part_end in parts if part_start < part_end]

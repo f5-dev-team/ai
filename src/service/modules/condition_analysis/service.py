@@ -59,7 +59,8 @@ class NoIndex:
 OpinionFn = Callable[[ConditionAnalysisRequest, ConditionInput], ConditionResult | None]
 # 요청 하나의 의견 전부(조건 id → 결과). 의견을 내지 못한 조건은 넣지 않는다.
 # 조건들을 한꺼번에 다뤄야 할 때 쓴다(검색 한 번, LLM 호출 여러 개를 동시에).
-OpinionsFn = Callable[[ConditionAnalysisRequest], Mapping[str, ConditionResult | None]]
+# 두 번째 값은 이 요청이 이미 쓴 시간(초)이다. 의견 쪽은 자기 시간 예산에서 이만큼을 뺀다.
+OpinionsFn = Callable[[ConditionAnalysisRequest, float], Mapping[str, ConditionResult | None]]
 
 ConditionAnalyzeFn = Callable[[ConditionAnalysisRequest], ConditionAnalysisResponse]
 
@@ -93,6 +94,7 @@ class ConditionAnalyzer:
         self._clock = clock
 
     def __call__(self, request: ConditionAnalysisRequest) -> ConditionAnalysisResponse:
+        # 요청의 시간 예산은 여기서부터 센다. 색인을 확인하느라 기다린 시간도 예산에 들어간다.
         started = self._clock()
         scholarship_id, version = request.scholarship_id, request.scholarship_version
         if not self._index.has(scholarship_id, version):
@@ -104,7 +106,7 @@ class ConditionAnalyzer:
             )
             raise IndexNotFoundError(f"색인이 없습니다 scholarshipId={scholarship_id}")
 
-        answers = self._answers(request)
+        answers = self._answers(request, started)
         results: list[ConditionResult] = []
         failed = 0
         for condition in request.conditions:
@@ -133,8 +135,13 @@ class ConditionAnalyzer:
             scholarship_id=scholarship_id, scholarship_version=version, results=results
         )
 
-    def _answers(self, request: ConditionAnalysisRequest) -> dict[str, ConditionResult | None]:
-        """조건 id → 결과. 의견을 내지 못한 조건은 None이거나 들어 있지 않다."""
+    def _answers(
+        self, request: ConditionAnalysisRequest, started: float
+    ) -> dict[str, ConditionResult | None]:
+        """조건 id → 결과. 의견을 내지 못한 조건은 None이거나 들어 있지 않다.
+
+        started는 요청을 받기 시작한 시각이다.
+        """
         if self._opinions is None:
             return {
                 condition.condition_id: self._checked(
@@ -143,7 +150,7 @@ class ConditionAnalyzer:
                 for condition in request.conditions
             }
         try:
-            given = self._opinions(request)
+            given = self._opinions(request, self._clock() - started)
         except Exception as exc:
             self._log_failure(request, exc)
             return {}

@@ -43,9 +43,14 @@ _BACKEND_WHITESPACE = re.compile(
 _JAVA_STRIP_CHARS = " \x1c\x1d\x1e\x1f"
 
 
+def collapse_whitespace(text: str) -> str:
+    """Backend가 공백으로 보는 문자의 연속을 공백 하나로 바꾼다. 앞뒤는 지우지 않는다."""
+    return _BACKEND_WHITESPACE.sub(" ", text)
+
+
 def normalize_whitespace(text: str) -> str:
     """줄바꿈·연속 공백을 공백 하나로 바꾸고 앞뒤 공백을 지운다(Backend 인용문 대조와 같은 규칙)."""
-    return _BACKEND_WHITESPACE.sub(" ", text).strip(_JAVA_STRIP_CHARS)
+    return collapse_whitespace(text).strip(_JAVA_STRIP_CHARS)
 
 
 class SourceKind(StrEnum):

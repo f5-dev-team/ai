@@ -1,6 +1,7 @@
 """조건마다 LLM에 보여 줄 원문 조각을 고르는 규칙.
 
 인용문이 든 chunk는 항상 들어가고, chunk 경계에 걸친 인용문은 이웃 chunk를 이어서 넣는다.
+이을 때는 chunk에 적어 둔 사이 글(gap)만 쓴다. 요청의 인용문에 맞춰 공백을 넣거나 빼지 않는다.
 """
 
 import logging
@@ -8,19 +9,28 @@ from pathlib import Path
 
 import pytest
 
-from src.service.modules.condition_analysis import retrieval
-from src.service.modules.condition_analysis.chunker import Chunk
+from src.service.modules.condition_analysis import chunker, retrieval
+from src.service.modules.condition_analysis.chunker import Chunk, split_sources
 from src.service.modules.condition_analysis.embedding import EmbeddingError
 from src.service.modules.condition_analysis.index import ChromaIndex
 from src.service.modules.condition_analysis.retrieval import Passage, select_passages
 from src.service.modules.condition_analysis.schemas import ConditionInput
+from src.service.modules.document_analysis.sources import normalize_whitespace
 from tests.condition_fakes import FakeEmbedder
+from tests.source_fakes import body_source
 
 SECRET_TEXT = "로그에나오면안되는조건설명"
 
 
-def chunk(order: int, text: str, document_id: str | None = None, page: int | None = None) -> Chunk:
-    return Chunk(document_id, page, order, text)
+def chunk(
+    order: int,
+    text: str,
+    document_id: str | None = None,
+    page: int | None = None,
+    gap: str | None = None,
+) -> Chunk:
+    """gap은 원문에서 앞 chunk와의 사이에 있던 글이다. 주지 않으면 모르는 것으로 둔다."""
+    return Chunk(document_id, page, order, text, "", gap)
 
 
 def condition(
@@ -110,22 +120,36 @@ def test_same_quote_in_body_and_attachment_brings_both_places():
 
 def test_quote_across_two_chunks_brings_them_as_one_passage():
     chunks = [
-        chunk(0, "□ 지원자격 가. 직전 학기 평점 3.5 이상인 자로서"),
-        chunk(1, "학과장이 추천한 자 나. 소득 8구간 이하"),
-        chunk(2, "□ 제출서류"),
+        chunk(0, "□ 지원자격 가. 직전 학기 평점 3.5 이상인 자로서", gap=""),
+        chunk(1, "학과장이 추천한 자 나. 소득 8구간 이하", gap=" "),
+        chunk(2, "□ 제출서류", gap=" "),
     ]
     quote = "평점 3.5 이상인 자로서 학과장이 추천한 자"
 
     [passage] = passages_for(FakeSource(chunks), condition(quote=quote))["1"]
 
     assert passage.orders == (0, 1)
-    assert passage.text == chunks[0].text + "\n" + chunks[1].text
+    assert passage.text == chunks[0].text + " " + chunks[1].text
     assert quote in passage.normalized
+
+
+def test_line_break_between_chunks_is_kept_in_the_joined_passage():
+    chunks = [chunk(0, "가. 재학생으로서", gap=""), chunk(1, "평점 3.5 이상인 자", gap="\n")]
+
+    [passage] = passages_for(
+        FakeSource(chunks), condition(quote="재학생으로서 평점 3.5 이상인 자")
+    )["1"]
+
+    assert passage.text == "가. 재학생으로서\n평점 3.5 이상인 자"
+    assert passage.normalized == "가. 재학생으로서 평점 3.5 이상인 자"
 
 
 def test_chunks_cut_in_the_middle_of_a_word_are_joined_without_a_space():
     # 공백 없는 긴 글은 글자 수로 잘린다. 원문에는 두 chunk 사이에 공백이 없다.
-    chunks = [chunk(0, "신청자격은재학생으로서직전학기"), chunk(1, "평점삼점오이상인자로한다")]
+    chunks = [
+        chunk(0, "신청자격은재학생으로서직전학기", gap=""),
+        chunk(1, "평점삼점오이상인자로한다", gap=""),
+    ]
     quote = "직전학기평점삼점오이상"
 
     [passage] = passages_for(FakeSource(chunks), condition(quote=quote))["1"]
@@ -134,11 +158,58 @@ def test_chunks_cut_in_the_middle_of_a_word_are_joined_without_a_space():
     assert quote in passage.normalized
 
 
+@pytest.mark.parametrize(
+    ("gap", "quote"),
+    [
+        # 원문은 붙어 있는데 인용문이 그 자리에 공백을 넣었다.
+        ("", "직전학기 평점삼점오이상"),
+        # 원문에는 공백이 있는데 인용문이 그 공백을 뺐다.
+        (" ", "직전학기평점삼점오이상"),
+        ("\n", "직전학기평점삼점오이상"),
+    ],
+)
+def test_the_request_quote_does_not_choose_how_chunks_are_joined(gap, quote):
+    # 이을 때 공백을 둘지를 인용문에 맞춰 고르면, 원문에 없는 구절이 근거로 나갈 수 있다.
+    chunks = [
+        chunk(0, "신청자격은재학생으로서직전학기", gap=""),
+        chunk(1, "평점삼점오이상인자로한다", gap=gap),
+    ]
+
+    found = passages_for(FakeSource(chunks), condition(quote=quote))["1"]
+
+    assert found == []
+
+
+def test_chunks_without_a_stored_gap_are_not_joined():
+    # 사이 글을 저장하기 전에 만든 색인의 chunk. chunk 하나 안에 있는 인용문만 찾는다.
+    chunks = [chunk(0, "가. 재학생으로서"), chunk(1, "평점 3.5 이상인 자")]
+
+    across = passages_for(FakeSource(chunks), condition(quote="재학생으로서 평점 3.5 이상인 자"))
+    inside = passages_for(FakeSource(chunks), condition(quote="평점 3.5 이상"))
+
+    assert across["1"] == []
+    assert [passage.orders for passage in inside["1"]] == [(1,)]
+
+
+def test_one_chunk_without_a_gap_stops_only_the_runs_that_cross_it():
+    chunks = [
+        chunk(0, "가. 재학생으로서", gap=""),
+        chunk(1, "평점 3.5 이상이고"),
+        chunk(2, "소득 8구간 이하인 자", gap=" "),
+    ]
+
+    before = passages_for(FakeSource(chunks), condition(quote="재학생으로서 평점 3.5"))
+    after = passages_for(FakeSource(chunks), condition(quote="이상이고 소득 8구간"))
+
+    assert before["1"] == []
+    assert [passage.orders for passage in after["1"]] == [(1, 2)]
+
+
 def test_quote_across_three_chunks():
     chunks = [
-        chunk(0, "가. 재학생으로서"),
-        chunk(1, "평점 3.5 이상이고"),
-        chunk(2, "소득 8구간 이하인 자"),
+        chunk(0, "가. 재학생으로서", gap=""),
+        chunk(1, "평점 3.5 이상이고", gap=" "),
+        chunk(2, "소득 8구간 이하인 자", gap=" "),
     ]
     quote = "재학생으로서 평점 3.5 이상이고 소득 8구간"
 
@@ -152,11 +223,14 @@ def test_quote_across_three_chunks():
     "chunks",
     [
         # 다른 페이지
-        [chunk(0, "가. 재학생으로서", "731", 1), chunk(1, "평점 3.5 이상인 자", "731", 2)],
+        [
+            chunk(0, "가. 재학생으로서", "731", 1, gap=""),
+            chunk(1, "평점 3.5 이상인 자", "731", 2, gap=" "),
+        ],
         # 다른 문서
-        [chunk(0, "가. 재학생으로서"), chunk(1, "평점 3.5 이상인 자", "731", 1)],
+        [chunk(0, "가. 재학생으로서", gap=""), chunk(1, "평점 3.5 이상인 자", "731", 1, gap=" ")],
         # 사이에 다른 chunk가 있다
-        [chunk(0, "가. 재학생으로서"), chunk(2, "평점 3.5 이상인 자")],
+        [chunk(0, "가. 재학생으로서", gap=""), chunk(2, "평점 3.5 이상인 자", gap=" ")],
     ],
 )
 def test_chunks_that_are_not_neighbours_are_not_joined(chunks):
@@ -218,7 +292,11 @@ def test_passages_have_no_duplicates_and_follow_the_text_order():
 
 
 def test_chunk_already_inside_a_joined_passage_is_not_added_again():
-    chunks = [chunk(0, "가. 재학생으로서"), chunk(1, "평점 3.5 이상인 자"), chunk(2, "□ 제출서류")]
+    chunks = [
+        chunk(0, "가. 재학생으로서", gap=""),
+        chunk(1, "평점 3.5 이상인 자", gap=" "),
+        chunk(2, "□ 제출서류", gap=" "),
+    ]
     source = FakeSource(chunks, nearest=[chunks[1], chunks[2]])
 
     found = passages_for(source, condition(quote="재학생으로서 평점 3.5 이상인 자"))["1"]
@@ -287,3 +365,48 @@ def test_passages_from_a_real_index(tmp_path: Path):
     # 임베딩 호출은 한 번이고 제한 시간이 전달된다.
     assert len(embedder.calls) == 1
     assert embedder.timeouts[-1] == 1.5
+
+
+# ---------- 실제 chunker가 자른 글 ----------
+
+
+@pytest.fixture
+def small_chunks(monkeypatch):
+    monkeypatch.setattr(chunker, "TARGET_CHARS", 60)
+    monkeypatch.setattr(chunker, "MAX_CHARS", 100)
+    monkeypatch.setattr(chunker, "MIN_CHARS", 10)
+
+
+def test_quote_over_a_cut_inside_a_word_matches_only_as_the_source_has_it(small_chunks, tmp_path):
+    # 공백 없는 긴 글은 100자에서 잘린다. 잘린 자리에 원문에는 공백이 없다.
+    body = "가" * 95 + "나다라마바" + "사아자차카" + "타" * 95
+    index = ChromaIndex(tmp_path / "chroma", FakeEmbedder())
+    index.replace("1001", 2, split_sources([body_source(body)]))
+
+    def found(quote: str) -> list[Passage]:
+        return select_passages(index, "1001", 2, [condition(quote=quote)], search_timeout=1.0)["1"]
+
+    assert [chunk.text[-5:] for chunk in index.chunks("1001", 2)][0] == "나다라마바"
+    [passage] = [passage for passage in found("라마바사아자") if len(passage.orders) > 1]
+    assert passage.orders == (0, 1)
+    # 이은 조각은 Backend가 대조하는 본문에 그대로 있다.
+    assert passage.normalized in normalize_whitespace(body)
+    # 잘린 자리에 공백을 넣은 인용문은 원문에 없다. 이은 조각이 만들어지지 않는다.
+    assert all(len(passage.orders) == 1 for passage in found("라마바 사아자"))
+
+
+def test_joined_passage_of_a_spaced_text_is_in_the_body(small_chunks, tmp_path):
+    sentences = [
+        f"{name}번째 문장은 장학금 신청 자격을 설명하는 긴 문장입니다." for name in "가나다라마"
+    ]
+    body = " ".join(sentences)
+    index = ChromaIndex(tmp_path / "chroma", FakeEmbedder())
+    index.replace("1001", 2, split_sources([body_source(body)]))
+    first, second = (chunk.text for chunk in index.chunks("1001", 2)[:2])
+    quote = first[-12:] + " " + second[:12]
+
+    found = select_passages(index, "1001", 2, [condition(quote=quote)], search_timeout=1.0)["1"]
+
+    [passage] = [passage for passage in found if len(passage.orders) > 1]
+    assert quote in passage.normalized
+    assert passage.normalized in body

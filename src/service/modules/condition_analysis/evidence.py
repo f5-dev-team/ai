@@ -41,7 +41,7 @@ from src.service.modules.condition_analysis.service import fallback_result
 from src.service.modules.document_analysis.schemas import SourceLocation
 from src.service.modules.document_analysis.sources import normalize_whitespace
 
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v5"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "evidence.md"
 SCHEMA_NAME = "condition_opinion"
 
@@ -168,15 +168,18 @@ def read_answer(
     evidence, dropped = verified_evidence(quotes, passages)
     if not evidence:
         return Answer(fallback_result(condition.condition_id), dropped, status)
-    reason = _checked_reason(reason)
-    downgraded = False
-    if status is not ConditionStatus.NEEDS_REVIEW and not may_judge(condition.field, profile):
+    downgraded = status is not ConditionStatus.NEEDS_REVIEW and not may_judge(
+        condition.field, profile
+    )
+    if downgraded:
         # 프롬프트가 막지만, LLM이 어겼을 때를 코드로 막는다.
-        # LLM의 이유는 의견을 담고 있어 쓰지 않는다.
-        downgraded = True
+        # LLM의 이유는 의견을 담고 있어 쓰지 않는다. 쓰지 않을 이유는 검사하지도 않는다.
+        # 검사에 걸려 답을 통째로 버리면 확인된 근거까지 잃는다.
         reason = (
             CODE_ONLY_REASON if condition.field in CODE_ONLY_FIELDS else NO_STUDENT_VALUE_REASON
         )
+    else:
+        reason = _checked_reason(reason)
     result = ConditionResult(
         condition_id=condition.condition_id,
         status=ConditionStatus.NEEDS_REVIEW if downgraded else status,

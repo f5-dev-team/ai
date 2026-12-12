@@ -8,7 +8,10 @@ import pytest
 
 from src.service.modules.condition_analysis import chunker
 from src.service.modules.condition_analysis.chunker import Chunk, split_sources
-from src.service.modules.document_analysis.sources import normalize_whitespace
+from src.service.modules.document_analysis.sources import (
+    collapse_whitespace,
+    normalize_whitespace,
+)
 from tests.source_fakes import body_source, hwp_source, pdf_source
 
 # 본문은 줄바꿈 없는 한 줄로 온다.
@@ -234,3 +237,100 @@ def test_chunks_cover_the_text_verbatim_for_many_shapes(small_chunks, text):
         assert text[position:found].strip() == ""
         position = found + len(normalized)
     assert text[position:].strip() == ""
+
+
+# ---------- chunk 사이의 글(gap) ----------
+
+SHAPES = [
+    BODY,
+    "Ⅰ. 사업 개요 1. 목적: 인재 양성 2. 대상: 재학생 Ⅱ. 신청 방법 1) 온라인 접수 2) 서류 제출",
+    "① 소득 8구간 이하②차상위계층③기초생활수급자 ※ 증빙서류 필수",
+    "표지가 하나도 없는 긴 안내문입니다. 문장만 이어집니다. 끝. " * 5,
+    "가" * 250,
+    "□  지원자격\n\n  가. 재학생   \n나. 평점 3.5 이상\n" * 6,
+    "공백없이이어지는긴글" * 12 + " 그리고 띄어 쓴 글이 이어집니다. " + "다시붙여쓴글" * 20,
+]
+
+
+@pytest.mark.parametrize("text", SHAPES)
+def test_gaps_put_the_chunks_back_into_the_source_text(small_chunks, text):
+    chunks = split_sources([hwp_source("7", text)])
+
+    assert len(chunks) > 1
+    assert chunks[0].gap == ""
+    # chunk와 사이 글을 차례로 이으면 원문(줄 안의 공백만 정리한 글)이 그대로 나온다.
+    rebuilt = "".join(chunk.gap + chunk.text for chunk in chunks)
+    assert rebuilt == chunker._line_text(text).strip()
+    # Backend가 대조하는 글(공백을 정리한 한 줄)과도 같다.
+    assert normalize_whitespace(rebuilt) == normalize_whitespace(text)
+    for chunk in chunks[1:]:
+        assert chunk.gap.strip() == ""
+
+
+def test_gap_is_empty_where_a_word_was_cut_and_a_space_where_a_space_was(small_chunks):
+    cut_in_word = split_sources([body_source("가" * 250)])
+    cut_at_space = split_sources(
+        [
+            body_source(
+                " ".join(
+                    f"{name}번째 문장은 장학금 신청 자격을 설명하는 긴 문장입니다."
+                    for name in "가나다"
+                )
+            )
+        ]
+    )
+
+    assert [chunk.gap for chunk in cut_in_word] == ["", "", ""]
+    assert [chunk.gap for chunk in cut_at_space] == ["", " ", " "][: len(cut_at_space)]
+
+
+def test_first_chunk_of_every_page_and_source_has_an_empty_gap(small_chunks):
+    sources = [
+        body_source(
+            "□ 지원자격 가. 재학생 나. 평점 3.5 이상 □ 제출서류 1. 신청서 2. 성적증명서 3. 추천서"
+        ),
+        pdf_source(
+            "9", ["□ 선발 방법 - 서류 심사 - 면접 심사 □ 발표 - 개별 통지", "□ 문의 - 장학팀"]
+        ),
+    ]
+
+    chunks = split_sources(sources)
+
+    firsts = {}
+    for chunk in chunks:
+        firsts.setdefault((chunk.document_id, chunk.page), chunk)
+    assert len(firsts) == 3
+    assert [chunk.gap for chunk in firsts.values()] == ["", "", ""]
+
+
+# ---------- Backend가 공백으로 보지 않는 문자 ----------
+
+
+@pytest.mark.parametrize("character", ["\x85", "\x1c", "\x1d", "\x1e"])
+def test_characters_backend_keeps_do_not_break_lines(character):
+    # str.splitlines()는 이 문자들에서 줄을 나눈다. Backend는 이 문자들을 그대로 둔다.
+    # 줄을 나누면 "재학생 지원 가능"이 대조를 통과하지만 Backend는 그 구절을 받지 않는다.
+    text = f"재학생{character}지원 가능"
+
+    [chunk] = split_sources([body_source(text)])
+
+    assert chunk.text == text
+    assert "재학생 지원 가능" not in normalize_whitespace(chunk.text)
+    assert normalize_whitespace(chunk.text) == normalize_whitespace(text)
+
+
+def test_control_character_at_the_end_of_a_line_is_kept():
+    # 줄 끝의 \x1c는 Backend 본문에서 글 가운데에 남는다(앞뒤 끝에서만 지워진다).
+    text = "재학생\x1c\n지원 가능"
+
+    [chunk] = split_sources([hwp_source("7", text)])
+
+    assert chunk.text == "재학생\x1c\n지원 가능"
+    assert normalize_whitespace(chunk.text) == normalize_whitespace(text)
+
+
+def test_lines_break_only_at_characters_backend_treats_as_whitespace():
+    for character in "\n\r\x0b\f\u2028\u2029":
+        assert collapse_whitespace(character) == " "
+        [chunk] = split_sources([hwp_source("7", f"가. 재학생{character}나. 휴학생")])
+        assert chunk.text == "가. 재학생\n나. 휴학생"

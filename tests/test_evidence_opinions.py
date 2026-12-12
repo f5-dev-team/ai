@@ -40,13 +40,17 @@ from src.service.modules.condition_analysis.schemas import (
     ConditionResult,
     ConditionStatus,
 )
-from src.service.modules.condition_analysis.service import NO_EVIDENCE_REASON, ConditionAnalyzer
+from src.service.modules.condition_analysis.service import (
+    NO_EVIDENCE_REASON,
+    AnalysisUnavailableError,
+    ConditionAnalyzer,
+)
 from src.service.modules.document_analysis.analyzer import SourceAnalyzer
 from src.service.modules.document_analysis.llm import LlmErrorKind
 from src.service.modules.document_analysis.sources import SourceLoader, normalize_whitespace
 from tests.backend_condition_rules import backend_rejection
 from tests.condition_fakes import FakeEmbedder
-from tests.fakes import WAIT_SECONDS
+from tests.fakes import WAIT_SECONDS, FakeClock
 from tests.llm_fakes import FakeLlmClient, LlmCall, llm_error
 from tests.source_fakes import FakeStore, body_source, pdf_source
 from tests.test_condition_analyses_api import URL, make_request
@@ -572,6 +576,106 @@ def test_llm_is_not_called_when_no_time_is_left(index, make_opinions):
 
     assert response.status_code == 503
     assert llm.calls == []
+
+
+class SlowIndex:
+    """색인을 확인하는 데 시간이 걸리는 색인(색인 적재가 잠금을 잡고 있을 때). 시계만 넘긴다."""
+
+    def __init__(self, index: ChromaIndex, clock: FakeClock, seconds: float) -> None:
+        self._index = index
+        self._clock = clock
+        self.seconds = seconds
+
+    def has(self, scholarship_id: str, scholarship_version: int) -> bool:
+        self._clock.advance(self.seconds)
+        return self._index.has(scholarship_id, scholarship_version)
+
+
+def ask(index, opinions, clock: FakeClock, request: dict):
+    analyzer = ConditionAnalyzer(index, opinions=opinions, clock=clock)
+    return analyzer(ConditionAnalysisRequest.model_validate(request))
+
+
+def test_time_spent_checking_the_index_is_taken_from_the_request_budget(
+    index, make_opinions, embedder
+):
+    # 요청의 8초는 색인을 확인하기 전부터 센다. 확인에 6.5초를 썼으면 검색과 LLM에는 1.5초만 준다.
+    clock = FakeClock()
+    llm = good_llm()
+    opinions = make_opinions(llm, clock=clock)
+
+    response = ask(SlowIndex(index, clock, 6.5), opinions, clock, make_request())
+
+    assert len(response.results) == 2
+    assert embedder.timeouts == [1.5]
+    assert [call.timeout for call in llm.calls] == [1.5, 1.5]
+
+
+def test_search_gets_its_own_limit_when_plenty_of_time_is_left(index, make_opinions, embedder):
+    clock = FakeClock()
+    opinions = make_opinions(good_llm(), clock=clock)
+
+    ask(SlowIndex(index, clock, 1.0), opinions, clock, make_request())
+
+    assert embedder.timeouts == [opinions_module.SEARCH_TIMEOUT_SECONDS]
+
+
+def test_nothing_is_searched_or_asked_when_the_index_check_used_the_budget(
+    index, make_opinions, embedder
+):
+    clock = FakeClock()
+    llm = good_llm()
+    opinions = make_opinions(llm, clock=clock)
+
+    with pytest.raises(AnalysisUnavailableError):
+        ask(SlowIndex(index, clock, 7.8), opinions, clock, make_request())
+
+    # 남은 0.2초로는 LLM을 부를 수 없다. 조각도 찾지 않는다(임베딩 호출 없음).
+    assert llm.calls == []
+    assert embedder.calls == []
+
+
+def test_cached_answers_are_returned_even_when_the_budget_is_used_up(
+    index, make_opinions, embedder
+):
+    clock = FakeClock()
+    llm = good_llm()
+    opinions = make_opinions(llm, clock=clock)
+    slow = SlowIndex(index, clock, 0.0)
+    first = ask(slow, opinions, clock, make_request())
+    embedder.calls.clear()
+
+    slow.seconds = 30.0
+    again = ask(slow, opinions, clock, make_request())
+
+    assert again == first
+    assert len(llm.calls) == 2
+    assert embedder.calls == []
+
+
+def test_time_already_spent_can_be_given_to_the_opinions_directly(index, make_opinions, embedder):
+    llm = good_llm()
+    opinions = make_opinions(llm, clock=FakeClock())
+    request = ConditionAnalysisRequest.model_validate(make_request())
+
+    assert opinions(request, 7.9) == {}
+    assert llm.calls == []
+    assert len(opinions(request)) == 2
+    assert embedder.timeouts == [opinions_module.SEARCH_TIMEOUT_SECONDS]
+
+
+def test_log_counts_conditions_that_ran_out_of_time_before_the_search(index, make_opinions, caplog):
+    caplog.set_level(logging.INFO)
+    opinions = make_opinions(good_llm(), clock=FakeClock())
+
+    opinions(ConditionAnalysisRequest.model_validate(make_request()), 8.0)
+
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == OPINIONS_LOGGER and record.getMessage().startswith("조건 의견 ")
+    ]
+    assert "llmCalls=0 answered=0 unfinished=0 limited=0 errors=no_time:2 " in line
 
 
 def test_call_timeout_shrinks_to_the_time_left(index, make_opinions):

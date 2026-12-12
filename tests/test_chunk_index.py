@@ -3,12 +3,13 @@
 실제 Chroma를 임시 폴더에 열어 확인한다. 임베딩은 가짜를 쓴다(네트워크 없음).
 """
 
-import os
 from pathlib import Path
 
 import pytest
 
+from src.common import config
 from src.service.modules.condition_analysis import index as index_module
+from src.service.modules.condition_analysis import setup
 from src.service.modules.condition_analysis.chunker import Chunk
 from src.service.modules.condition_analysis.embedding import EmbeddingError
 from src.service.modules.condition_analysis.index import ChromaIndex, client_settings
@@ -112,6 +113,27 @@ def test_stored_chunks_come_back_unchanged(index: ChromaIndex):
     assert index.has("1001", 2) is True
     # 본문의 documentId·page는 None으로, 줄바꿈과 제목도 그대로 돌아온다.
     assert index.chunks("1001", 2) == CHUNKS
+
+
+def test_gap_between_chunks_is_stored_and_read_back(index: ChromaIndex):
+    chunks = [
+        Chunk(None, None, 0, "신청자격은재학생으로서직전학기", "", ""),
+        Chunk(None, None, 1, "평점삼점오이상인자로한다.", "", ""),
+        Chunk(None, None, 2, "다음 문장은 띄어 쓴다.", "", " "),
+        Chunk(None, None, 3, "- 줄을 바꾼 항목", "", "\n"),
+    ]
+
+    index.replace("1001", 2, chunks)
+
+    assert index.chunks("1001", 2) == chunks
+    assert [chunk.gap for chunk in index.search("1001", 2, ["평점"], 4)[0]].count(None) == 0
+
+
+def test_chunk_stored_without_a_gap_comes_back_without_one(index: ChromaIndex):
+    # 사이 글을 저장하기 전에 만든 색인과 같은 모양이다.
+    index.replace("1001", 2, CHUNKS)
+
+    assert [chunk.gap for chunk in index.chunks("1001", 2)] == [None, None, None]
 
 
 def test_has_is_exact_about_id_and_version(index: ChromaIndex):
@@ -282,6 +304,13 @@ def test_analyzer_answers_404_or_200_by_what_the_index_holds(index: ChromaIndex)
     assert other_version.status_code == 404
 
 
-def test_tests_do_not_write_to_the_real_index_folder():
-    # 테스트는 임시 폴더만 쓴다. 서버 설정(CHROMA_DIR)이 테스트 환경에 새지 않았는지 확인한다.
-    assert not os.environ.get("CHROMA_DIR")
+def test_tests_do_not_open_the_server_index_folder(tmp_path: Path):
+    # 개발자의 셸에 CHROMA_DIR이 있어도 테스트는 그 값을 읽지 않는다(conftest가 먼저 지운다).
+    # 앱 설정을 conftest 다음에 불러왔으므로 설정값도 비어 있다.
+    assert not config.CHROMA_DIR
+    # 설정값이 있더라도 테스트 환경(LLM_PROVIDER=mock)의 서버용 색인은 폴더를 만들지 않는다.
+    folder = tmp_path / "server-chroma"
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(config, "CHROMA_DIR", str(folder))
+        assert setup.build_default_index() is None
+    assert not folder.exists()

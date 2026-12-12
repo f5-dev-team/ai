@@ -5,10 +5,12 @@
 """
 
 import threading
+import time
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
-# 임베딩 호출 한 번의 제한 시간(초). 색인 적재와 조건 분석 모두 이 안에 끝나야 한다.
+# 임베딩 호출 한 번의 제한 시간(초). 색인 적재는 호출마다 이 시간을 쓴다.
+# 조건 분석은 시간 예산이 짧아 embed()에 따로 준 시간을 쓴다.
 EMBEDDING_TIMEOUT_SECONDS = 10.0
 # 한 번에 보내는 글의 수. 공고 하나의 chunk는 보통 이보다 적다.
 BATCH_SIZE = 96
@@ -28,7 +30,8 @@ class Embedder(Protocol):
     def embed(self, texts: Sequence[str], timeout: float | None = None) -> list[list[float]]:
         """글마다 벡터 하나를 같은 순서로 돌려준다. 실패하면 EmbeddingError.
 
-        timeout을 주면 호출 한 번의 제한 시간으로 쓴다(조건 분석은 시간 예산이 짧다).
+        timeout을 주면 이 embed() 전체에 쓸 수 있는 시간이다(조건 분석은 시간 예산이 짧다).
+        글이 많아 여러 번에 나눠 보낼 때도 합쳐서 이 시간을 넘지 않는다.
         """
         ...
 
@@ -46,21 +49,31 @@ class OpenAiEmbedder:
         model: str,
         sdk_factory: Callable[[], Any] = _create_openai_sdk,
         timeout: float = EMBEDDING_TIMEOUT_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.model = model
         self._sdk_factory = sdk_factory
         self._timeout = timeout
+        self._clock = clock
         self._sdk: Any = None
         # 색인 적재 스레드와 요청 스레드가 함께 쓴다.
         self._lock = threading.Lock()
 
     def embed(self, texts: Sequence[str], timeout: float | None = None) -> list[list[float]]:
         vectors: list[list[float]] = []
-        limit = self._timeout if timeout is None else timeout
+        started = self._clock()
         try:
             sdk = self._get_sdk()
             for start in range(0, len(texts), BATCH_SIZE):
                 batch = list(texts[start : start + BATCH_SIZE])
+                if timeout is None:
+                    # 색인 적재: 호출마다 같은 제한 시간을 쓴다.
+                    limit = self._timeout
+                else:
+                    # 조건 분석: 앞 호출들이 쓴 시간을 빼고 남은 시간만 준다.
+                    limit = timeout - (self._clock() - started)
+                    if limit <= 0:
+                        raise TimeoutError
                 response = sdk.embeddings.create(model=self.model, input=batch, timeout=limit)
                 # 응답의 순서는 index로 확인한다.
                 ordered = sorted(response.data, key=lambda item: item.index)

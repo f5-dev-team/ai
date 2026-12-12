@@ -7,6 +7,8 @@ LLM이 의견을 냈더라도 이 규칙에 걸리면 NEEDS_REVIEW로 내린다.
 - 학과(department)와 거주지(residenceAddress)는 코드만 온다. 공고의 학과·지역 이름과 비교할 수
   없으므로 의견을 내지 않는다.
 - 조건의 field에 해당하는 학생 값이 없거나 비어 있으면 의견을 내지 않는다.
+- 소득 산정 정보(incomeAssessment)는 구간(bracket)이 있어야 값으로 본다. 산정 상태(status)와
+  구간 체계(scale)만으로는 값이 아니다.
 - field가 other처럼 정해진 항목이 없으면, 학생 값이 하나라도 있어야 의견을 낼 수 있다.
 
 순수 함수만 둔다. 학생 정보를 로그에 남기지 않는다.
@@ -52,8 +54,23 @@ def has_values_for(field: str, profile: Mapping[str, Any]) -> bool:
     keys = PROFILE_KEYS_BY_FIELD.get(field)
     if keys is None:
         # 정해진 항목이 없는 조건(other): 값이 하나라도 있어야 한다.
-        return any(_usable(value) for value in profile.values())
-    return any(_usable(profile.get(key)) for key in keys)
+        keys = tuple(profile)
+    return any(_usable_item(key, profile.get(key)) for key in keys)
+
+
+def _usable_item(key: str, value: Any) -> bool:
+    if key == "incomeAssessment":
+        return _usable_income(value)
+    return _usable(value)
+
+
+def _usable_income(value: Any) -> bool:
+    """소득 산정 정보에 쓸 수 있는 구간이 있는지. status와 scale만 있으면 값이 없는 것이다."""
+    if not isinstance(value, Mapping):
+        return False
+    if "status" in value and value["status"] in _EMPTY_VALUES:
+        return False
+    return _usable(value.get("bracket"))
 
 
 def _usable(value: Any) -> bool:

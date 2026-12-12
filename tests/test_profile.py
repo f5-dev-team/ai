@@ -37,6 +37,16 @@ RESIDENCE = {"status": "REGISTERED", "sidoCode": "41", "sigunguCode": "41590"}
         ("age", {"birthDate": "2004-03-02"}),
         ("volunteerHours", {"volunteerMinutes": 0}),
         ("incomeBracket", {"incomeAssessment": INCOME}),
+        ("incomeBracket", {"incomeAssessment": {**INCOME, "bracket": 0}}),  # 0도 값이다
+        ("incomeBracket", {"incomeAssessment": {"bracket": "3"}}),
+        # 구간이 없어도 특별 자격은 따로 본다.
+        (
+            "incomeBracket",
+            {
+                "incomeAssessment": {"status": "CALCULATED", "scale": "TEN_BRACKETS"},
+                "specialEligibility": "NEAR_POOR",
+            },
+        ),
         ("incomeBracket", {"specialEligibility": "NEAR_POOR"}),
         ("incomeBracket", {"specialEligibility": "NONE"}),  # "둘 다 아님"은 값이다
         (
@@ -62,6 +72,11 @@ def test_opinion_is_allowed_when_the_student_value_is_there(field, profile):
         ("age", {"birthDate": None}),
         ("incomeBracket", {"incomeAssessment": NO_INCOME}),
         ("incomeBracket", {"incomeAssessment": {**INCOME, "bracket": None}}),
+        # 산정 상태와 구간 체계만 있고 구간이 없다. 구간이 아예 안 온 것도 값이 없는 것이다.
+        ("incomeBracket", {"incomeAssessment": {"status": "CALCULATED", "scale": "TEN_BRACKETS"}}),
+        ("incomeBracket", {"incomeAssessment": {"scale": "TEN_BRACKETS", "year": 2026}}),
+        ("incomeBracket", {"incomeAssessment": "CALCULATED"}),
+        ("other", {"incomeAssessment": {"status": "CALCULATED", "scale": "TEN_BRACKETS"}}),
         ("incomeBracket", {"incomeAssessment": {**INCOME, "status": "UNKNOWN"}}),
         ("incomeBracket", {"specialEligibility": "UNKNOWN"}),
         ("incomeBracket", {"incomeAssessment": None, "specialEligibility": None}),

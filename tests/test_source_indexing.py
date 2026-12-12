@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from src.common import config
 from src.service import main
 from src.service.main import create_app
-from src.service.modules.condition_analysis import setup
+from src.service.modules.condition_analysis import embedding, setup
 from src.service.modules.condition_analysis.chunker import Chunk
 from src.service.modules.condition_analysis.embedding import (
     BATCH_SIZE,
@@ -36,7 +36,7 @@ from src.service.modules.document_analysis.schemas import (
 )
 from src.service.modules.document_analysis.sources import SourceLoader
 from tests.condition_fakes import FakeEmbedder
-from tests.fakes import WAIT_SECONDS
+from tests.fakes import WAIT_SECONDS, FakeClock
 from tests.llm_fakes import FakeLlmClient
 from tests.source_fakes import FakeStore, body_source, make_input, pdf_source
 
@@ -466,6 +466,60 @@ def test_embedder_sends_the_model_and_timeout_and_keeps_the_order():
         "input": ["가", "나다", "라마바"],
         "timeout": 7.0,
     }
+
+
+class TickingSdk(FakeEmbeddingSdk):
+    """호출 한 번에 정해 둔 시간이 걸리는 것처럼 시계를 넘긴다."""
+
+    def __init__(self, clock: FakeClock, seconds: float) -> None:
+        super().__init__()
+        self._clock = clock
+        self._seconds = seconds
+
+    def _create(self, **kwargs):
+        self._clock.advance(self._seconds)
+        return super()._create(**kwargs)
+
+
+def many_texts(batches: int) -> list[str]:
+    return [f"글 {number}" for number in range(embedding.BATCH_SIZE * batches)]
+
+
+def test_time_given_to_embed_covers_all_batches_together():
+    # 조건이 많은 요청은 질의를 여러 번에 나눠 보낸다. 번마다 같은 제한 시간을 주면
+    # 합쳐서 요청의 시간 예산을 넘긴다. 앞 호출이 쓴 시간을 빼고 남은 시간만 준다.
+    clock = FakeClock()
+    sdk = TickingSdk(clock, seconds=1.0)
+    embedder = OpenAiEmbedder("m", sdk_factory=lambda: sdk, clock=clock)
+
+    vectors = embedder.embed(many_texts(3), timeout=2.5)
+
+    assert len(vectors) == embedding.BATCH_SIZE * 3
+    assert [call["timeout"] for call in sdk.calls] == [2.5, 1.5, 0.5]
+
+
+def test_embed_stops_before_a_batch_when_its_time_is_used_up():
+    clock = FakeClock()
+    sdk = TickingSdk(clock, seconds=1.0)
+    embedder = OpenAiEmbedder("m", sdk_factory=lambda: sdk, clock=clock)
+
+    with pytest.raises(EmbeddingError) as caught:
+        embedder.embed(many_texts(5), timeout=2.5)
+
+    # 세 번째 호출까지 2.5초를 다 썼다. 네 번째는 부르지 않는다.
+    assert caught.value.error_type == "TimeoutError"
+    assert len(sdk.calls) == 3
+
+
+def test_indexing_keeps_the_same_time_limit_for_every_batch():
+    # 색인 적재(시간을 따로 주지 않음)는 호출마다 기본 제한 시간을 그대로 쓴다.
+    clock = FakeClock()
+    sdk = TickingSdk(clock, seconds=4.0)
+    embedder = OpenAiEmbedder("m", sdk_factory=lambda: sdk, timeout=7.0, clock=clock)
+
+    embedder.embed(many_texts(3))
+
+    assert [call["timeout"] for call in sdk.calls] == [7.0, 7.0, 7.0]
 
 
 def test_embedder_sends_many_texts_in_batches():

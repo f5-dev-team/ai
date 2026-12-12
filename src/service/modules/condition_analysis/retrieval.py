@@ -4,8 +4,10 @@
 
 - 조건의 sourceQuote가 든 chunk는 항상 넣는다. 조건 추출 때 그 구절에서 조건이 나왔다.
 - 인용문이 chunk 두세 개에 걸쳐 있으면 그 이웃 chunk들을 이어 조각 하나로 만든다.
-  이을 때 사이에 공백을 둘지는 인용문이 실제로 맞는 쪽으로 정한다. 원문에 없는 공백이 끼어들면
-  그 자리에 걸친 구절이 Backend의 본문 대조에서 떨어진다.
+  이을 때는 chunk를 만들 때 적어 둔 사이 글(Chunk.gap)을 그대로 넣는다. 그래야 이은 조각이
+  원문과 같다. 요청의 인용문에 맞춰 공백을 넣거나 빼지 않는다. 그렇게 하면 원문에 없는 구절이
+  대조를 통과하고, Backend의 본문 대조에서 응답 전체가 버려진다.
+  사이 글을 모르는 chunk(이 값을 저장하기 전에 만든 색인)는 잇지 않는다.
 - 나머지는 벡터 검색으로 채운다. 요청의 조건 전체를 임베딩 호출 한 번으로 찾는다.
   검색이 실패하면 인용문이 든 조각만으로 진행한다.
 
@@ -15,7 +17,6 @@
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import product
 from typing import Protocol
 
 from src.service.modules.condition_analysis.chunker import Chunk
@@ -108,8 +109,8 @@ def _quote_passages(
             run = chunks[start : start + size]
             if not _same_place(run):
                 continue
-            passage = _joined(run, normalized[start : start + size], wanted)
-            if passage is not None:
+            passage = _joined(run)
+            if passage is not None and wanted in passage.normalized:
                 return [passage]
     return []
 
@@ -123,20 +124,15 @@ def _same_place(run: Sequence[Chunk]) -> bool:
     )
 
 
-def _joined(run: Sequence[Chunk], normalized: Sequence[str], wanted: str) -> Passage | None:
-    """이웃 chunk를 이어 인용문이 나오면 그 조각. chunk 사이는 원문에서 공백이거나 붙어 있다."""
-    for joiners in product((" ", ""), repeat=len(run) - 1):
-        text = normalized[0]
-        for joiner, part in zip(joiners, normalized[1:], strict=True):
-            text += joiner + part
-        if wanted not in text:
-            continue
-        raw = run[0].text
-        for joiner, chunk in zip(joiners, run[1:], strict=True):
-            raw += ("\n" if joiner else "") + chunk.text
-        first = run[0]
-        return Passage(first.document_id, first.page, tuple(chunk.order for chunk in run), raw)
-    return None
+def _joined(run: Sequence[Chunk]) -> Passage | None:
+    """이웃 chunk를 원문에 있던 대로 이은 조각. 사이 글을 모르는 chunk가 있으면 None."""
+    first = run[0]
+    text = first.text
+    for chunk in run[1:]:
+        if chunk.gap is None:
+            return None
+        text += chunk.gap + chunk.text
+    return Passage(first.document_id, first.page, tuple(chunk.order for chunk in run), text)
 
 
 def _single(chunk: Chunk) -> Passage:

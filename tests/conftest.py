@@ -6,6 +6,9 @@ os.environ.setdefault("PYTHON_DOTENV_DISABLED", "1")
 # 테스트는 실제 LLM API를 부르지 않는다. 셸에 값이 있어도 mock으로 고정하고 키를 지운다.
 os.environ["LLM_PROVIDER"] = "mock"
 os.environ.pop("OPENAI_API_KEY", None)
+# 셸에 서버용 색인 폴더가 잡혀 있어도 테스트는 그 폴더를 보지 않는다.
+# 색인 테스트는 임시 폴더를 쓴다.
+os.environ.pop("CHROMA_DIR", None)
 
 import pytest  # noqa: E402
 

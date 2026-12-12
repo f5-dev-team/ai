@@ -226,10 +226,16 @@ class EvidenceOpinions:
             max_workers=MAX_CONCURRENT_CALLS, thread_name_prefix="condition-llm"
         )
 
-    def __call__(self, request: ConditionAnalysisRequest) -> dict[str, ConditionResult]:
-        """조건 id → 결과. 의견을 내지 못한 조건은 들어 있지 않다."""
+    def __call__(
+        self, request: ConditionAnalysisRequest, spent_seconds: float = 0.0
+    ) -> dict[str, ConditionResult]:
+        """조건 id → 결과. 의견을 내지 못한 조건은 들어 있지 않다.
+
+        spent_seconds는 이 요청이 여기 오기 전에 이미 쓴 시간이다(색인 확인). 마감은 요청이 시작된
+        때부터 센다.
+        """
         started = self._clock()
-        deadline = started + self._budget_seconds
+        deadline = started - max(spent_seconds, 0.0) + self._budget_seconds
         profile = request.student_profile
         today = self._today().isoformat()
         # LLM에 주는 학생 정보와 날짜가 캐시 열쇠에 들어간다. 값이 다르면 의견도 다를 수 있다.
@@ -256,12 +262,17 @@ class EvidenceOpinions:
 
         outcomes: list[_Outcome] = []
         unfinished = 0
+        if waiting and deadline - self._clock() < MIN_CALL_SECONDS:
+            # LLM을 부를 시간이 남지 않았으면 조각도 찾지 않는다(임베딩 호출도 하지 않는다).
+            outcomes.extend(_Outcome(None, "no_time") for _ in waiting)
+            waiting = []
         if waiting:
             passages = select_passages(
                 self._source,
                 request.scholarship_id,
                 request.scholarship_version,
                 [condition for condition, _ in waiting],
+                # 검색(임베딩 전체)에는 요청의 남은 시간까지만 준다.
                 search_timeout=max(min(SEARCH_TIMEOUT_SECONDS, deadline - self._clock()), 0.1),
             )
             futures: dict[Future[_Outcome], ConditionInput] = {}

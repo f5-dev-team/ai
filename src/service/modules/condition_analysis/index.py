@@ -82,16 +82,7 @@ class ChromaIndex:
                 embeddings=vectors,
                 documents=[chunk.text for chunk in chunks],
                 metadatas=[
-                    {
-                        "scholarshipId": scholarship_id,
-                        "version": scholarship_version,
-                        "documentId": chunk.document_id or _BODY,
-                        "page": chunk.page or _NO_PAGE,
-                        "order": chunk.order,
-                        "heading": chunk.heading,
-                        # 모델이 바뀌면 벡터의 차원과 뜻이 달라진다. 검색 때 같은 모델의 것만 본다.
-                        "embeddingModel": self._embedder.model,
-                    }
+                    _metadata(scholarship_id, scholarship_version, chunk, self._embedder.model)
                     for chunk in chunks
                 ],
             )
@@ -139,8 +130,8 @@ class ChromaIndex:
     ) -> list[list[Chunk]]:
         """질의마다 뜻이 가까운 chunk를 가까운 순서로. 그 공고·버전 안에서만 찾는다.
 
-        질의 전체를 임베딩 호출 한 번으로 보낸다. timeout은 그 호출의 제한 시간이다.
-        임베딩이 실패하면 EmbeddingError.
+        질의 전체를 임베딩 요청 한 번에 담아 보낸다(질의가 많으면 임베딩 쪽에서 나눠 보낸다).
+        timeout은 그 임베딩 전체에 쓸 수 있는 시간이다. 임베딩이 실패하면 EmbeddingError.
         """
         if not queries:
             return []
@@ -196,6 +187,25 @@ def _embedding_text(chunk: Chunk) -> str:
     return chunk.text
 
 
+def _metadata(
+    scholarship_id: str, scholarship_version: int, chunk: Chunk, embedding_model: str
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "scholarshipId": scholarship_id,
+        "version": scholarship_version,
+        "documentId": chunk.document_id or _BODY,
+        "page": chunk.page or _NO_PAGE,
+        "order": chunk.order,
+        "heading": chunk.heading,
+        # 모델이 바뀌면 벡터의 차원과 뜻이 달라진다. 검색 때 같은 모델의 것만 본다.
+        "embeddingModel": embedding_model,
+    }
+    if chunk.gap is not None:
+        # 앞 chunk와의 사이에 원문에 있던 글. 이웃 chunk를 이을 때 이 값을 쓴다.
+        metadata["gap"] = chunk.gap
+    return metadata
+
+
 def _to_chunk(document: str, metadata: dict[str, Any]) -> Chunk:
     return Chunk(
         document_id=metadata["documentId"] or None,
@@ -203,4 +213,6 @@ def _to_chunk(document: str, metadata: dict[str, Any]) -> Chunk:
         order=int(metadata["order"]),
         text=document,
         heading=metadata.get("heading") or "",
+        # 이 값을 저장하기 전에 만든 색인에는 없다. 없으면 이웃과 잇지 않는다.
+        gap=metadata.get("gap"),
     )

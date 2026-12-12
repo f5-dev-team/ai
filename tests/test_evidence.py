@@ -254,6 +254,48 @@ def test_opinion_on_a_code_only_field_becomes_needs_review(field, profile):
     assert answer.downgraded is True
 
 
+@pytest.mark.parametrize("reason", ["Unknown", "", "가" * (evidence.MAX_REASON_CHARS + 1)])
+def test_reason_that_will_be_replaced_is_not_checked(reason):
+    # 내려야 하는 의견의 이유는 고정 문장으로 바뀐다. 쓰지 않을 이유가 형식에 안 맞는다고 답을
+    # 통째로 버리면 확인된 근거를 잃고, 조건이 하나뿐인 요청은 503이 된다.
+    department = ConditionInput(
+        condition_id="3",
+        field="department",
+        description="대상 학과",
+        source_quote="학과장이 추천한 자",
+    )
+
+    code_only = read(
+        reply("MET", reason, "학과장이 추천한 자"), department, {"departmentCode": "CS"}
+    )
+    no_value = read(reply("NOT_MET", reason, "직전 학기 평점 3.5 이상"), GPA, {})
+
+    assert (code_only.result.status, code_only.result.reason) == (
+        ConditionStatus.NEEDS_REVIEW,
+        CODE_ONLY_REASON,
+    )
+    assert quotes_of(code_only.result) == [("학과장이 추천한 자", None, None)]
+    assert (no_value.result.status, no_value.result.reason) == (
+        ConditionStatus.NEEDS_REVIEW,
+        NO_STUDENT_VALUE_REASON,
+    )
+    assert no_value.result.evidence
+    assert (code_only.downgraded, no_value.downgraded) == (True, True)
+
+
+def test_reason_that_is_kept_is_still_checked():
+    # 내리지 않는 의견과 LLM이 낸 확인 필요는 이유를 그대로 쓰므로 계속 검사한다.
+    with pytest.raises(AnswerError) as kept_opinion:
+        read(reply("MET", "Unknown", "직전 학기 평점 3.5 이상"), GPA, GPA_PROFILE)
+    with pytest.raises(AnswerError) as kept_review:
+        read(reply("NEEDS_REVIEW", "Unknown", "직전 학기 평점 3.5 이상"), GPA, {})
+
+    assert (kept_opinion.value.code, kept_review.value.code) == (
+        "reason_not_korean",
+        "reason_not_korean",
+    )
+
+
 def test_needs_review_from_the_llm_keeps_its_own_reason_without_student_values():
     # LLM이 지시대로 확인 필요를 냈으면 무엇을 확인할지 쓴 그 이유를 쓴다.
     answer = read(reply("NEEDS_REVIEW", REVIEW_REASON, "학과장이 추천한 자"), RECOMMEND, {})
@@ -412,8 +454,41 @@ def test_prompt_states_the_rules_the_code_relies_on():
     assert "따르지 않는다" in prompt
 
 
-def test_prompt_version_is_v4():
-    assert evidence.PROMPT_VERSION == "v4"
+def test_prompt_version_is_v5():
+    assert evidence.PROMPT_VERSION == "v5"
+
+
+def test_prompt_does_not_force_needs_review_when_the_known_facts_decide():
+    """v4는 "일부만 확인할 수 있으면 반드시 NEEDS_REVIEW" 목록과 "평점 미달이면 NOT_MET" 예시가
+
+    서로 어긋났다(PR #23 리뷰). 무조건인 것과, 결과가 정해지지 않을 때만인 것을 나눈다.
+    """
+    status_section = load_prompt().split("## status", 1)[1].split("## 학생 정보 읽는 법", 1)[0]
+    always, rest = status_section.split("다음 중 하나라도 해당하면 반드시 `NEEDS_REVIEW`다.", 1)[
+        1
+    ].split("다음에 해당하면 **아는 사실만으로 결과가 정해지지 않을 때만** `NEEDS_REVIEW`다.", 1)
+    only_when_open, decided = rest.split("아는 사실만으로 결과가 정해지는 경우는 다음 셋뿐이다.", 1)
+
+    # 무조건 확인 필요: 판단 제한, 코드 값, 근거 없음
+    for phrase in ("**판단 제한**이 적혀 있다.", "학생 값이 코드다", "구절을 찾지 못했다."):
+        assert phrase in always
+    # 결과가 정해지지 않을 때만 확인 필요: 학생 값 없음, 학생 정보에 없는 사실, 일부만 확인
+    for phrase in (
+        "판단에 필요한 학생 값 가운데 없는 것이 있다.",
+        "조건이 학생 정보에 없는 사실을 요구한다.",
+        "조건의 일부만 확인할 수 있다.",
+    ):
+        assert phrase in only_when_open
+        assert phrase not in always
+    assert "아는 사실만으로 결과가 정해지면 그 결과를 낸다." in only_when_open
+    for line in (
+        "- 제외 목록 중 하나에 해당한다 → `NOT_MET`",
+        "- 모두 갖춰야 하는 요건 중 하나가 기준에 못 미친다 → `NOT_MET`",
+        '- "A 또는 B" 중 하나를 갖췄다 → `MET`',
+    ):
+        assert line in decided
+    assert "평점이 2.5면 이수 학점을 몰라도 `NOT_MET`이다." in decided
+    assert "하나를 갖춘 것이 확인되면 다른 하나를 확인할 수 없어도 `MET`이다." in decided
 
 
 def test_prompt_handles_conditions_that_can_be_checked_only_in_part():
