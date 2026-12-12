@@ -11,6 +11,9 @@ Backend 근거(06e1ce8)
 - enrollmentStatus, gender, grade의 값 조건은 인용문을 보지 않고 값만 비교한다
   (AnalysisResultEvaluator.compareExact).
 - 계약에는 부정 operator가 없다.
+- nationalityType은 EQ와 KOREAN·FOREIGNER 두 값으로만 받는다(f02be72, ScholarshipConditionRules).
+  TEXT로 보내면 응답 전체가 버려진다. 그래서 국적 값 조건을 낮출 때는 field도 other로 바꾼다
+  (_text_changes). 낮추는 코드는 모두 이 함수를 거친다.
 - 인용문이 수급·차상위 한 낱말인 TEXT 조건은 자동 판정된다(IncomeRule.SPECIAL_TARGET).
   나열에서 한 낱말만 뽑힌 조건을 합치는 규칙은 두지 않는다. 인용문이 원문의 어느 자리에서
   나왔는지 모르면 다른 자리의 나열과 잘못 합칠 수 있다. 프롬프트 규칙에만 맡긴다.
@@ -22,7 +25,11 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
-from src.service.modules.document_analysis.contract_validator import has_valid_expected_value
+from src.service.modules.document_analysis.contract_validator import (
+    NATIONALITY_FIELD,
+    OTHER_FIELD,
+    has_valid_expected_value,
+)
 from src.service.modules.document_analysis.schemas import Requirement
 
 
@@ -195,7 +202,11 @@ def refine(requirement: Requirement, *, exclusion_title: str | None = None) -> R
     # 2. 우대·가점
     in_description = _PREFERENCE.search(requirement.description) is not None
     in_quote = _PREFERENCE.search(quote) is not None
-    if in_description or (in_quote and requirement.operator == "TEXT"):
+    if _is_optional_nationality(requirement):
+        # 국적 우대는 값 조건 그대로 둔다(nationalityType + EQ + required false. 12/13 Backend와
+        # 정한 형식). Backend는 우대 조건을 판정에 넣지 않으므로 값이 달라도 부적격이 되지 않는다.
+        pass
+    elif in_description or (in_quote and requirement.operator == "TEXT"):
         if requirement.required or requirement.operator != "TEXT":
             requirement = _as_text(requirement, required=False)
             rules.append(Rule.PREFERENCE)
@@ -228,7 +239,7 @@ def refine(requirement: Requirement, *, exclusion_title: str | None = None) -> R
         changes: dict[str, object] = {}
         if requirement.operator != "TEXT":
             # "평점 3.0에 미달하는 학생"이 값 조건으로 나오면 자동 판정이 거꾸로 된다.
-            changes.update(operator="TEXT", expected_value=None, gpa_scale=None)
+            changes.update(_text_changes(requirement))
         if not _NEGATIVE.search(requirement.description):
             # 문장을 지어내지 않고 원문의 제목과 항목을 그대로 잇는다. "지원할 수 없다"로 쓰면
             # 결격 사유(선발 뒤 자격을 잃는 사유) 같은 제목에서 뜻이 달라진다.
@@ -367,9 +378,24 @@ def _plain(value: object) -> object:
     return value if type(value) is str else repr(value)
 
 
+def _text_changes(requirement: Requirement) -> dict[str, object]:
+    """값 조건을 TEXT로 낮출 때 바꾸는 값. 국적은 TEXT로 보낼 수 없어 field를 other로 옮긴다."""
+    changes: dict[str, object] = {"operator": "TEXT", "expected_value": None, "gpa_scale": None}
+    if requirement.field == NATIONALITY_FIELD:
+        changes["field"] = OTHER_FIELD
+    return changes
+
+
 def _as_text(requirement: Requirement, **changes: object) -> Requirement:
-    update = {"operator": "TEXT", "expected_value": None, "gpa_scale": None, **changes}
-    return requirement.model_copy(update=update)
+    return requirement.model_copy(update={**_text_changes(requirement), **changes})
+
+
+def _is_optional_nationality(requirement: Requirement) -> bool:
+    return (
+        requirement.field == NATIONALITY_FIELD
+        and requirement.operator == "EQ"
+        and not requirement.required
+    )
 
 
 def _values(requirement: Requirement) -> list[object]:

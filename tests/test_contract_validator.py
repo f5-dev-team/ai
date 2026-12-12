@@ -25,6 +25,7 @@ from src.service.modules.document_analysis.contract_validator import (
     _REQUIREMENT_FIELDS,
     FIELDS,
     MISSING_LABEL,
+    NATIONALITY_VALUES,
     OPERATORS,
     PRIORITIES,
     UNLOGGABLE_LABEL,
@@ -60,6 +61,19 @@ def req(**changes) -> dict:
 def without(key: str) -> dict:
     requirement = req()
     del requirement[key]
+    return requirement
+
+
+def nationality(**changes) -> dict:
+    """규칙에 맞는 국적 조건 하나(nationalityType EQ KOREAN)에서 일부만 바꾼다."""
+    requirement = {
+        "field": "nationalityType",
+        "operator": "EQ",
+        "expectedValue": "KOREAN",
+        "required": True,
+        "description": "대한민국 국적자",
+    }
+    requirement.update(changes)
     return requirement
 
 
@@ -101,6 +115,11 @@ def dump(requirement: Requirement) -> dict:
 
 VALID = [
     pytest.param(req(required=False), id="A2 required false"),
+    # 국적(Backend DocumentAnalysisIntegrationTest.storesExtractedNationalityCondition)
+    pytest.param(nationality(), id="국적 EQ KOREAN"),
+    pytest.param(nationality(expectedValue="FOREIGNER"), id="국적 EQ FOREIGNER"),
+    pytest.param(nationality(required=False), id="국적 EQ 우대(required false)"),
+    pytest.param(nationality(gpaScale=None), id="국적 EQ gpaScale null"),
     pytest.param(
         {
             "field": "other",
@@ -257,6 +276,29 @@ INVALID = [
     pytest.param(req(operator=None), "operator", id="A5 operator null"),
     pytest.param(req(operator="GT"), "operator", id="A5 operator 목록에 없는 이름"),
     pytest.param(req(operator="gte"), "operator", id="A5 operator 소문자"),
+    # 국적. ScholarshipConditionRules.java:22-25는 EQ + KOREAN/FOREIGNER + gpaScale null만 받는다.
+    pytest.param(
+        nationality(operator="TEXT", expectedValue=None),
+        "operator_for_field",
+        id="국적 TEXT null(다른 field와 달리 거부)",
+    ),
+    pytest.param(
+        nationality(operator="IN", expectedValue=["KOREAN"]), "operator_for_field", id="국적 IN"
+    ),
+    pytest.param(
+        nationality(operator="IN", expectedValue=["KOREAN", "FOREIGNER"]),
+        "operator_for_field",
+        id="국적 IN 두 값",
+    ),
+    pytest.param(nationality(operator="GTE"), "operator_for_field", id="국적 GTE"),
+    pytest.param(nationality(expectedValue="한국"), "expected_value", id="국적 EQ 두 값이 아님"),
+    pytest.param(nationality(expectedValue="korean"), "expected_value", id="국적 EQ 소문자"),
+    pytest.param(nationality(expectedValue="KOREAN "), "expected_value", id="국적 EQ 뒤 공백"),
+    pytest.param(nationality(expectedValue="OTHER"), "expected_value", id="국적 EQ OTHER"),
+    pytest.param(nationality(expectedValue=None), "expected_value", id="국적 EQ null"),
+    pytest.param(nationality(expectedValue=1), "expected_value", id="국적 EQ 숫자"),
+    pytest.param(nationality(expectedValue=["KOREAN"]), "expected_value", id="국적 EQ 배열"),
+    pytest.param(nationality(gpaScale=4.5), "gpa_scale", id="국적 EQ + gpaScale"),
     # A6. TEXT
     pytest.param(req(operator="TEXT", expectedValue="x"), "expected_value", id="A6 TEXT + 문자열"),
     pytest.param(req(operator="TEXT", expectedValue=3), "expected_value", id="A6 TEXT + 숫자"),
@@ -814,7 +856,7 @@ def test_decimal_used_for_gpa_comparison_equals_the_number_in_the_emitted_json(v
 
 
 def test_allowed_names_match_the_backend_rules():
-    # ScholarshipConditionRules.java:9-12, V1__baseline_schema.sql의 CHECK ck_05_01, ck_05_04
+    # ScholarshipConditionRules.java:11-14·22, CHECK ck_05_01(V1), ck_05_05(V9, 국적 추가)
     assert FIELDS == {
         "department",
         "grade",
@@ -826,8 +868,10 @@ def test_allowed_names_match_the_backend_rules():
         "age",
         "residenceAddress",
         "gender",
+        "nationalityType",
         "other",
     }
+    assert NATIONALITY_VALUES == {"KOREAN", "FOREIGNER"}
     assert OPERATORS == {"GTE", "LTE", "EQ", "IN", "TEXT"}
 
 

@@ -42,8 +42,11 @@ from src.service.modules.document_analysis.contract_validator import (
     FIELDS,
     GPA_FIELDS,
     INCOME_FIELD,
+    NATIONALITY_FIELD,
     NUMERIC_FIELDS,
     OPERATORS,
+    OTHER_FIELD,
+    has_valid_expected_value,
 )
 from src.service.modules.document_analysis.exclusion_title import ExclusionTitles
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
@@ -71,7 +74,7 @@ from src.service.modules.document_analysis.sources import (
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v5"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "condition_extraction.md"
 SCHEMA_NAME = "scholarship_conditions"
 # LLM 출력에서 신청 기간 구절을 담는 키. 응답 계약의 키가 아니라 LLM과 주고받는 이름이다.
@@ -99,7 +102,7 @@ AGE_FIELD = "age"
 MAX_CHILD_AGE_LIMIT = 18
 _ASCII_DIGITS = re.compile(r"[0-9]+")
 # Backend가 값만 비교해서 판정하는 field. 값 조건이면 인용문이 달라도 같은 조건으로 본다.
-VALUE_ONLY_FIELDS = frozenset({"grade", "enrollmentStatus", "gender"})
+VALUE_ONLY_FIELDS = frozenset({"grade", "enrollmentStatus", "gender", NATIONALITY_FIELD})
 
 
 class ConditionExtractionError(Exception):
@@ -560,6 +563,7 @@ def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:
     if match is None:
         return DropReason.QUOTE_NOT_FOUND
 
+    field_name = condition.field
     operator = condition.operator
     expected = condition.expected_value
     gpa_scale = condition.gpa_scale
@@ -591,14 +595,25 @@ def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:
         # 조건과 기준 점수는 그대로 두고 gpaScale만 지운다.
         gpa_scale = None
         gpa_scale_cleared = True
-    expected = _normalize_expected_value(condition.field, operator, expected)
+    if field_name == NATIONALITY_FIELD:
+        if gpa_scale is not None:
+            # 국적에는 만점이 없다. 그대로 두면 계약 위반으로 조건이 빠진다.
+            gpa_scale = None
+            gpa_scale_cleared = True
+        if not has_valid_expected_value(field_name, operator, expected):
+            # Backend는 국적 조건을 EQ와 KOREAN·FOREIGNER 두 값으로만 받는다. TEXT, IN, 다른 값은
+            # 조건 하나가 아니라 응답 전체를 버리게 만든다. 문장은 남기고, 정해진 항목이 없는
+            # 확인 필요 조건(other + TEXT)으로 바꾼다.
+            downgraded = downgraded or operator != "TEXT"
+            field_name, operator, expected = OTHER_FIELD, "TEXT", None
+    expected = _normalize_expected_value(field_name, operator, expected)
 
     location = None
     if match.document_id is not None:
         location = SourceLocation(document_id=match.document_id, page=match.page, section=None)
     try:
         requirement = Requirement(
-            field=condition.field,
+            field=field_name,
             operator=operator,
             expected_value=expected,
             gpa_scale=gpa_scale,
@@ -679,7 +694,7 @@ def _remove_duplicates(requirements: list[Requirement]) -> list[Requirement]:
     """같은 조건은 하나만 남긴다. 남은 조건의 순서는 바꾸지 않는다.
 
     1단계: 구조와 인용문이 모두 같은 조건(_duplicate_key)은 하나만 남긴다.
-    2단계: 학년·학적·성별의 값 조건은 여러 출처에서 나왔으면 인용문이 달라도 한 출처의 것만
+    2단계: 학년·학적·성별·국적의 값 조건은 여러 출처에서 나왔으면 인용문이 달라도 한 출처의 것만
     남긴다(_value_only_key). 같은 출처 안에서는 1단계까지만 한다. 한 문서 안에서 인용문이 다르면
     대상 집단이나 학기 같은 단서가 다른 조건일 수 있다.
 
@@ -733,7 +748,7 @@ def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
 
 
 def _value_only_key(requirement: Requirement) -> tuple[object, ...] | None:
-    # 학년·학적·성별의 값 조건은 Backend가 값만 비교해서 판정하므로 값이 같으면 판정도 같다.
+    # 학년·학적·성별·국적의 값 조건은 Backend가 값만 비교해서 판정하므로 값이 같으면 판정도 같다.
     # 본문과 첨부는 표현이 달라 인용문이 다르고, 그대로 두면 화면에 같은 조건이 두 번 보인다.
     # TEXT 조건은 값이 없고 인용문이 곧 내용이라 여기에 넣지 않는다.
     if requirement.field not in VALUE_ONLY_FIELDS or requirement.operator == "TEXT":

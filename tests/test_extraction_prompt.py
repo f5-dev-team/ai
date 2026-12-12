@@ -5,7 +5,11 @@ import re
 
 import pytest
 
-from src.service.modules.document_analysis.contract_validator import FIELDS, OPERATORS
+from src.service.modules.document_analysis.contract_validator import (
+    FIELDS,
+    NATIONALITY_VALUES,
+    OPERATORS,
+)
 from src.service.modules.document_analysis.extractor import (
     PERIOD_QUOTE_KEY,
     PROMPT_PATH,
@@ -50,7 +54,7 @@ def test_prompt_has_no_snake_case_names():
 
 @pytest.mark.parametrize(
     "value",
-    ["ENROLLED", "ON_LEAVE", "GRADUATED", "OTHER", "MALE", "FEMALE"],
+    ["ENROLLED", "ON_LEAVE", "GRADUATED", "OTHER", "MALE", "FEMALE", *sorted(NATIONALITY_VALUES)],
 )
 def test_prompt_lists_the_fixed_string_values(value):
     assert f'"{value}"' in load_prompt()
@@ -61,6 +65,13 @@ def _section(title: str) -> str:
     _, _, rest = load_prompt().partition(f"## {title}\n")
     assert rest, f"절이 없음: {title}"
     return rest.split("\n## ", 1)[0]
+
+
+def _subsection(title: str) -> str:
+    """`## field와 값` 절에서 `### 제목` 아래의 본문만 꺼낸다."""
+    _, _, rest = _section("field와 값").partition(f"### {title}\n")
+    assert rest, f"절이 없음: {title}"
+    return rest.split("\n### ", 1)[0]
 
 
 @pytest.mark.parametrize("phrase", ["선발 순서", "동점자", "예산 소진", "다른 장학금", "잔여 예산"])
@@ -212,11 +223,76 @@ def test_prompt_keeps_grade_and_gpa_as_value_conditions_next_to_other_qualificat
     assert "`previousSemesterGpa` / `GTE` / 3.5" in section
 
 
+# ---------- v5: 국적 ----------
+
+
+def test_prompt_version_is_v5():
+    assert PROMPT_VERSION == "v5"
+
+
+def test_prompt_counts_the_field_names_it_lists():
+    assert f"아래 {len(FIELDS)}개 이름 중 하나" in _section("출력")
+
+
+def test_prompt_writes_nationality_only_as_eq_with_the_two_values():
+    # Backend(ScholarshipConditionRules)는 nationalityType을 EQ와 두 값으로만 받는다.
+    section = _section("field와 값")
+    nationality = _subsection("국적")
+
+    assert "`nationalityType`에는 `EQ`만 쓴다" in section
+    assert "`IN`, `TEXT`, 다른 값은 쓰지 않는다" in nationality
+    assert '`EQ` `"KOREAN"`' in nationality
+    assert '`EQ` `"FOREIGNER"`' in nationality
+    # 예전 규칙(국적은 항상 other + TEXT)이 남아 있으면 두 규칙이 부딪친다.
+    assert "국적 조건은 `other` + `TEXT` + `null`" not in load_prompt()
+
+
+def test_prompt_sends_unclear_nationality_to_other_text():
+    nationality = _subsection("국적")
+
+    for phrase in ("복수국적", "재외국민", "영주권자", "모두 대상", "특정 나라"):
+        assert phrase in nationality
+    assert "`other` + `TEXT`" in nationality
+    # 값으로 옮기지 않는 경우의 "해당 field + TEXT"가 국적에는 해당하지 않는다고 적는다.
+    assert "`nationalityType`은 `TEXT`로 쓸 수 없으므로" in _section("값으로 옮기지 않는 경우")
+
+
+def test_prompt_does_not_turn_an_exclusion_of_foreigners_into_korean():
+    nationality = _subsection("국적")
+
+    assert "`외국인 제외`" in nationality
+    assert '`EQ` `"KOREAN"`으로 뒤집지 않는다' in nationality
+
+
+@pytest.mark.parametrize("who", ["가족", "학교", "근로지·부서 이름", "맡을 일", "서류 이름"])
+def test_prompt_uses_nationality_only_for_the_applicant(who):
+    # 0단계에서 본 함정: 다자녀 가정의 자녀 국적, 학교의 "국적", 근로지 이름, 외국인 응대 우대.
+    nationality = _subsection("국적")
+
+    assert "**지원자 본인**" in nationality
+    assert who in nationality.split("**지원자 본인의 국적이 아니다**", 1)[1].split("\n- ", 1)[0]
+
+
+def test_prompt_does_not_make_nationality_from_the_title_alone():
+    # Backend와 정한 형식: 제목에만 '외국인'이 나오면 EQ를 만들지 않는다.
+    nationality = _subsection("국적")
+
+    assert "**지원 자격(신청 대상, 지원 대상, 선발 대상)을 적은 문장**" in nationality
+    title_rule = nationality.split("**제목·사업 이름에만 나온다**", 1)[1]
+    assert "공고 제목" in title_rule
+    assert "그것만으로는 만들지 않는다" in title_rule
+    assert "그 나라에서 본 외국인" in title_rule
+
+
+def test_prompt_writes_a_nationality_preference_as_an_optional_value_condition():
+    # 국적 우대는 nationalityType + EQ + required false(12/13 Backend와 정한 형식).
+    assert "`EQ` + 값 + `required: false`" in _subsection("국적")
+    preference = _section("우대·가점 항목")
+    assert "예외는 국적 우대 하나다" in preference
+    assert '`nationalityType` / `EQ` / `"FOREIGNER"` / `required: false`' in preference
+
+
 # ---------- v4: 신청 기간 구절 ----------
-
-
-def test_prompt_version_is_v4():
-    assert PROMPT_VERSION == "v4"
 
 
 def test_schema_puts_the_period_quote_after_the_conditions_and_allows_null():

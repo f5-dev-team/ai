@@ -1,7 +1,7 @@
 """Backend 계약 검증기.
 
-분석 함수가 돌려준 조건을 Backend(f5-dev-team/backend develop dc8753f)와 같은 규칙으로
-하나씩 검사한다. Backend는 조건이 하나라도 규칙을 어기면 응답 전체를 버리고 그 공고를
+분석 함수가 돌려준 조건을 Backend(f5-dev-team/backend develop dc8753f, 국적은 f02be72)와 같은
+규칙으로 하나씩 검사한다. Backend는 조건이 하나라도 규칙을 어기면 응답 전체를 버리고 그 공고를
 다시 분석하지 않는다. 여기서는 어긴 조건만 빼고 requirementsComplete를 false로 낮춘다.
 
 신청 기간(validate_application_period)은 응답에 하나뿐이라 조건처럼 빼지 않는다. 어긴 값만
@@ -37,7 +37,11 @@ NUMERIC_FIELDS = frozenset(
 STRING_FIELDS = frozenset({"department", "enrollmentStatus", "residenceAddress", "gender"})
 INCOME_FIELD = "incomeBracket"
 OTHER_FIELD = "other"
-FIELDS = NUMERIC_FIELDS | STRING_FIELDS | {INCOME_FIELD, OTHER_FIELD}
+# 국적 구분. Backend는 이 field를 EQ와 아래 두 값으로만 받는다. TEXT, IN, 다른 값은 응답 전체를
+# 버리게 만든다. 값으로 옮기지 못한 국적 조건은 other + TEXT로 보낸다.
+NATIONALITY_FIELD = "nationalityType"
+NATIONALITY_VALUES = frozenset({"KOREAN", "FOREIGNER"})
+FIELDS = NUMERIC_FIELDS | STRING_FIELDS | {INCOME_FIELD, OTHER_FIELD, NATIONALITY_FIELD}
 GPA_FIELDS = frozenset({"cumulativeGpa", "previousSemesterGpa"})
 OPERATORS = frozenset({"GTE", "LTE", "EQ", "IN", "TEXT"})
 
@@ -374,6 +378,13 @@ def _check_expected_value_type(expected: object) -> None:
 
 def _check_expected_value(field: str, operator: str, expected: object) -> None:
     """A6~A9. ScholarshipConditionRules.isValid의 operator별 검사."""
+    if field == NATIONALITY_FIELD:
+        # 다른 문자열 field와 달리 TEXT도 받지 않는다.
+        if operator != "EQ":
+            raise _Rejected("operator_for_field")
+        if not (_is_text(expected) and expected in NATIONALITY_VALUES):
+            raise _Rejected("expected_value")
+        return
     can_be_number = field in NUMERIC_FIELDS or field == INCOME_FIELD
     can_be_text = field in STRING_FIELDS or field == INCOME_FIELD
     if operator == "TEXT":
