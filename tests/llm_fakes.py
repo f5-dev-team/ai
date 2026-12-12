@@ -40,6 +40,17 @@ def cond(
     }
 
 
+def answer(conditions: list[object] | tuple[object, ...] = (), period_quote: object = None) -> str:
+    """LLM 응답 원문(v4 모양). 조건 목록과 신청 기간 구절(applicationPeriodQuote)을 함께 담는다.
+
+    FakeLlmClient에 조건 목록(list)만 주면 이 키가 없는 옛 모양의 응답이 나간다.
+    """
+    return json.dumps(
+        {"conditions": list(conditions), "applicationPeriodQuote": period_quote},
+        ensure_ascii=False,
+    )
+
+
 def llm_error(kind: LlmErrorKind, status: int | None = None) -> LlmCallError:
     return LlmCallError(kind, status=status, error_type="FakeError")
 

@@ -1,10 +1,13 @@
 """조건 추출기: LLM 출력 → 검증 → 인용문 대조 → AnalysisOutput. 가짜 LLM만 쓴다."""
 
+import json
 import logging
 import time
+from datetime import date
 
 import pytest
 
+from src.service.modules.document_analysis import extractor as extractor_module
 from src.service.modules.document_analysis.analyzer import AnalysisOutput
 from src.service.modules.document_analysis.contract_validator import validate_requirements
 from src.service.modules.document_analysis.extractor import (
@@ -20,10 +23,11 @@ from src.service.modules.document_analysis.extractor import (
     load_prompt,
 )
 from src.service.modules.document_analysis.llm import LlmErrorKind
+from src.service.modules.document_analysis.period import ApplicationPeriod
 from src.service.modules.document_analysis.schemas import Requirement, SourceLocation
 from src.service.modules.document_analysis.sources import SkippedDocument, SkipReason
 from tests.fakes import FakeClock
-from tests.llm_fakes import FakeLlmClient, cond, llm_error
+from tests.llm_fakes import FakeLlmClient, answer, cond, llm_error
 from tests.source_fakes import body_source, hwp_source, make_input, pdf_source
 
 BODY = (
@@ -159,11 +163,11 @@ def test_duplicates_are_still_removed_before_priority_is_assigned():
     assert [r.priority for r in output.requirements] == [1]
 
 
-def test_prompt_version_and_llm_schema_are_unchanged_by_priority():
-    # 등급은 코드가 정한다. LLM에는 묻지 않으므로 프롬프트와 출력 스키마는 v3 그대로다.
+def test_priority_is_not_asked_from_the_llm():
+    # 등급은 코드가 정한다. LLM에는 묻지 않으므로 프롬프트와 조건 스키마에 priority가 없다.
+    # (프롬프트 버전은 신청 기간 절을 더하면서 v4가 됐다. 버전 확인은 test_extraction_prompt.py)
     condition = build_json_schema()["properties"]["conditions"]["items"]
 
-    assert PROMPT_VERSION == "v3"
     assert "priority" not in condition["properties"]
     assert "priority" not in load_prompt()
 
@@ -667,6 +671,120 @@ def test_broken_decimal_rule_applies_to_gpa_fields_only():
     assert (output.requirements[0].operator, output.requirements[0].expected_value) == ("GTE", 5)
 
 
+AGE_TEXT = "2003년 1월 1일 이후 출생자로서 고등학교 졸업 후 5년이 지나지 않은 자"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param(cond(AGE_TEXT, "age", "GTE", None), id="GTE 값 없음"),
+        pytest.param(cond(AGE_TEXT, "age", "LTE", None), id="LTE 값 없음"),
+        pytest.param(cond(AGE_TEXT, "grade", "EQ", None), id="EQ 값 없음"),
+        pytest.param(cond(AGE_TEXT, "enrollmentStatus", "EQ", None), id="문자열 field 값 없음"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", None), id="IN 값 없음"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", []), id="IN 빈 배열"),
+        pytest.param(cond(AGE_TEXT, "age", "GTE", 0), id="나이 0"),
+        pytest.param(cond(AGE_TEXT, "age", "LTE", -1), id="나이 음수"),
+        pytest.param(cond(AGE_TEXT, "grade", "EQ", 0), id="학년 0"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", [0, 1]), id="학년 배열에 0"),
+        pytest.param(cond(AGE_TEXT, "cumulativeGpa", "GTE", 0.0, scale=4.5), id="학점 0.0"),
+        pytest.param(cond(AGE_TEXT, "previousSemesterGpa", "GTE", 0), id="직전 학기 학점 0"),
+        pytest.param(cond(AGE_TEXT, "volunteerHours", "GTE", 0), id="봉사 시간 0"),
+        pytest.param(cond(AGE_TEXT, "incomeBracket", "LTE", -1), id="소득 구간 음수"),
+    ],
+)
+def test_value_operator_without_a_usable_value_is_downgraded_to_text(item):
+    # 값으로 옮기지 못한 조건이다. 빼지 않고 문장을 남겨 확인 필요 조건으로 낸다.
+    # 후처리는 끈다. 인용문에 "봉사"가 없는 volunteerHours를 other로 바꾸는 규칙이 따로 있다.
+    llm = FakeLlmClient([[item, GRADE]])
+
+    output = make_extractor(llm, refine=False)(body_input(f"지원 자격: {AGE_TEXT}. 3학년 이상"))
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    downgraded = output.requirements[0]
+    assert (downgraded.field, downgraded.operator) == (item["field"], "TEXT")
+    assert (downgraded.expected_value, downgraded.gpa_scale) == (None, None)
+    assert (downgraded.source_quote, downgraded.required) == (AGE_TEXT, True)
+    assert output.requirements_complete is True  # 낮춘 것은 빠진 조건이 아니다
+    assert checked.rejected == []
+    assert checked.requirements_complete is True
+    assert [r.field for r in checked.requirements] == [item["field"], "grade"]
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        pytest.param(cond(AGE_TEXT, "incomeBracket", "EQ", 0), ("EQ", 0), id="소득 0구간"),
+        pytest.param(cond(AGE_TEXT, "age", "LTE", 29), ("LTE", 29), id="나이 29"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", [2, 3]), ("IN", [2, 3]), id="학년 배열"),
+        pytest.param(
+            cond(AGE_TEXT, "previousSemesterGpa", "GTE", 0.5), ("GTE", 0.5), id="학점 0.5"
+        ),
+        pytest.param(
+            cond(AGE_TEXT, "enrollmentStatus", "EQ", "ENROLLED"), ("EQ", "ENROLLED"), id="문자열 값"
+        ),
+    ],
+)
+def test_value_operator_with_a_usable_value_is_kept(item, expected):
+    llm = FakeLlmClient([[item]])
+
+    output = make_extractor(llm, refine=False)(body_input(f"지원 자격: {AGE_TEXT}"))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value) == expected
+
+
+GUARDIAN_TEXT = "만 14세 미만 아동의 경우에는 법정대리인의 서명이 필요합니다"
+
+
+@pytest.mark.parametrize("limit", [13, 14, 18, 18.0])
+def test_maximum_age_of_eighteen_or_less_is_downgraded_to_text(limit):
+    # 서류 안내 문장의 나이가 최대 나이 조건으로 나오면 대학생이 모두 탈락한다.
+    llm = FakeLlmClient([[cond(GUARDIAN_TEXT, "age", "LTE", limit), GRADE]])
+
+    output = make_extractor(llm, refine=False)(body_input(f"{GUARDIAN_TEXT}. 3학년 이상"))
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    downgraded = output.requirements[0]
+    assert (downgraded.field, downgraded.operator) == ("age", "TEXT")
+    assert downgraded.expected_value is None
+    assert (downgraded.source_quote, downgraded.required) == (GUARDIAN_TEXT, True)
+    assert output.requirements_complete is True
+    assert checked.rejected == []
+    assert [r.field for r in checked.requirements] == ["age", "grade"]
+
+
+@pytest.mark.parametrize(
+    ("field", "operator", "value"),
+    [
+        pytest.param("age", "LTE", 19, id="최대 나이 19"),
+        pytest.param("age", "LTE", 39, id="최대 나이 39"),
+        pytest.param("age", "GTE", 18, id="최소 나이 18"),
+        pytest.param("age", "EQ", 18, id="나이 EQ 18"),
+        pytest.param("volunteerHours", "LTE", 18, id="다른 field의 LTE 18"),
+        pytest.param("grade", "LTE", 2, id="학년 LTE 2"),
+    ],
+)
+def test_only_a_maximum_age_of_eighteen_or_less_is_downgraded(field, operator, value):
+    llm = FakeLlmClient([[cond(GUARDIAN_TEXT, field, operator, value)]])
+
+    output = make_extractor(llm, refine=False)(body_input(GUARDIAN_TEXT))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value) == (operator, value)
+
+
+def test_value_downgrade_is_counted_in_the_log(caplog):
+    llm = FakeLlmClient([[cond(AGE_TEXT, "age", "GTE", 0), GRADE]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input(f"지원 자격: {AGE_TEXT}. 3학년 이상"))
+
+    done = next(r.getMessage() for r in caplog.records if "조건 추출 완료" in r.getMessage())
+    assert " downgraded=1 " in done
+    assert " dropped=0 " in done
+
+
 @pytest.mark.parametrize(
     "item",
     [
@@ -805,7 +923,8 @@ def test_same_condition_from_body_and_attachment_keeps_the_body_one():
     assert output.requirements_complete is True
 
 
-def test_same_structure_with_a_different_quote_is_kept_from_both_sources():
+def test_same_grade_value_with_a_different_quote_keeps_only_the_body_one():
+    # 학년·학적·성별의 값 조건은 Backend가 값만 비교한다. 인용문이 달라도 같은 조건이다.
     llm = FakeLlmClient(
         by_marker={
             "지원 자격:": [[GRADE]],
@@ -817,8 +936,9 @@ def test_same_structure_with_a_different_quote_is_kept_from_both_sources():
 
     assert [(r.source_quote, r.source_location) for r in output.requirements] == [
         ("3학년 이상", None),
-        ("지원 자격 3학년 이상", SourceLocation(document_id="3001", page=1, section=None)),
     ]
+    # 중복 제거는 "빠진 조건"으로 세지 않는다.
+    assert output.requirements_complete is True
 
 
 QUALIFIED = (
@@ -907,6 +1027,368 @@ def test_duplicate_rule(first, second, kept):
 
     assert len(output.requirements) == kept
     assert output.requirements[0].source_quote == first["sourceQuote"]
+
+
+# ---------- 중복 제거: 학년·학적·성별의 값 조건은 출처가 다르면 인용문이 달라도 합친다 ----------
+
+TARGET_BODY = "모집 대상: 3학년 이상 재학생 / 여학생 / 평점 4.5 만점 기준 3.5 이상"
+TARGET_PDF = (
+    "선발 기준: 3학년부터 지원 가능, 현재 재학 중인 자, 여자 대학생, 4.5 만점 기준 3.5 이상"
+)
+TARGET_HWP = "제출 안내: 3학년, 4학년 대상"
+PDF_LOCATION = SourceLocation(document_id="3001", page=1, section=None)
+
+
+def run_two_sources(body_conditions, pdf_conditions, *, body_first=True, **options):
+    llm = FakeLlmClient(by_marker={"모집 대상:": [body_conditions], "선발 기준:": [pdf_conditions]})
+    sources = [body_source(TARGET_BODY), pdf_source("3001", [TARGET_PDF])]
+    if not body_first:
+        sources.reverse()
+    return make_extractor(llm, **options)(make_input(*sources))
+
+
+@pytest.mark.parametrize(
+    ("body_condition", "pdf_condition"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능", "grade", "GTE", 3),
+            id="grade",
+        ),
+        pytest.param(
+            cond("재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+            cond("현재 재학 중인 자", "enrollmentStatus", "EQ", "ENROLLED"),
+            id="enrollmentStatus",
+        ),
+        pytest.param(
+            cond("여학생", "gender", "EQ", "FEMALE"),
+            cond("여자 대학생", "gender", "EQ", "FEMALE"),
+            id="gender",
+        ),
+    ],
+)
+@pytest.mark.parametrize("body_first", [True, False], ids=["본문 먼저", "첨부 먼저"])
+def test_same_value_from_body_and_attachment_keeps_the_body_one(
+    body_condition, pdf_condition, body_first
+):
+    output = run_two_sources([body_condition], [pdf_condition], body_first=body_first)
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        (body_condition["sourceQuote"], None)
+    ]
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, {"3001"}).rejected == []
+
+
+def test_same_value_from_two_attachments_keeps_the_first_one():
+    llm = FakeLlmClient(
+        by_marker={
+            "선발 기준:": [[cond("3학년부터 지원 가능", "grade", "IN", [3, 4])]],
+            "제출 안내:": [[cond("3학년, 4학년 대상", "grade", "IN", [4, 3])]],
+        }
+    )
+    sources = [pdf_source("3001", [TARGET_PDF]), hwp_source("3002", TARGET_HWP)]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("3학년부터 지원 가능", PDF_LOCATION)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "from_body"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년 이상 재학생", "grade", "GTE", 3),
+            True,
+            id="본문 안의 grade",
+        ),
+        pytest.param(
+            cond("재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+            cond("3학년 이상 재학생", "enrollmentStatus", "EQ", "ENROLLED"),
+            True,
+            id="본문 안의 enrollmentStatus",
+        ),
+        pytest.param(
+            cond("여자 대학생", "gender", "EQ", "FEMALE"),
+            cond("현재 재학 중인 자, 여자 대학생", "gender", "EQ", "FEMALE"),
+            False,
+            id="첨부 안의 gender",
+        ),
+    ],
+)
+def test_same_value_with_a_different_quote_in_one_source_is_kept_twice(first, second, from_body):
+    # 한 문서 안에서 인용문이 다르면 대상 집단·학기 같은 단서가 다른 조건일 수 있다.
+    conditions = [first, second]
+    body, attachment = (conditions, []) if from_body else ([], conditions)
+
+    output = run_two_sources(body, attachment, refine=False)
+
+    assert [r.source_quote for r in output.requirements] == [
+        first["sourceQuote"],
+        second["sourceQuote"],
+    ]
+
+
+@pytest.mark.parametrize("body_first", [True, False], ids=["본문 먼저", "첨부 먼저"])
+def test_every_same_value_from_the_attachment_is_merged_into_the_body_ones(body_first):
+    # 본문의 두 조건은 서로 합치지 않는다. 첨부의 두 조건은 본문에 같은 값이 있어서 모두 빠진다.
+    output = run_two_sources(
+        [cond("3학년 이상", "grade", "GTE", 3), cond("3학년 이상 재학생", "grade", "GTE", 3)],
+        [
+            cond("3학년부터 지원 가능", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능, 현재 재학 중인 자", "grade", "GTE", 3),
+        ],
+        body_first=body_first,
+        refine=False,
+    )
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("3학년 이상", None),
+        ("3학년 이상 재학생", None),
+    ]
+
+
+def test_same_grade_value_with_a_different_required_is_kept_from_both_sources():
+    output = run_two_sources(
+        [cond("3학년 이상", "grade", "GTE", 3)],
+        [cond("3학년부터 지원 가능", "grade", "GTE", 3, required=False)],
+    )
+
+    assert [(r.source_quote, r.required) for r in output.requirements] == [
+        ("3학년 이상", True),
+        ("3학년부터 지원 가능", False),
+    ]
+
+
+def test_same_gpa_value_with_a_different_quote_is_kept_from_both_sources():
+    # 학점·소득·거주지 같은 다른 field는 학기·기간 단서가 인용문에만 있어서 인용문까지 본다.
+    output = run_two_sources(
+        [cond("평점 4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5)],
+        [cond("4.5 만점 기준 3.5 이상", "cumulativeGpa", "GTE", 3.5, scale=4.5)],
+    )
+
+    assert [(r.source_quote, r.source_location) for r in output.requirements] == [
+        ("평점 4.5 만점 기준 3.5 이상", None),
+        ("4.5 만점 기준 3.5 이상", PDF_LOCATION),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body_condition", "pdf_condition"),
+    [
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능", "grade", "GTE", 4),
+            id="값 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상", "grade", "GTE", 3),
+            cond("3학년부터 지원 가능", "grade", "EQ", 3),
+            id="operator 다름",
+        ),
+        pytest.param(
+            cond("3학년 이상 재학생", "enrollmentStatus"),
+            cond("현재 재학 중인 자", "enrollmentStatus"),
+            id="TEXT는 인용문이 내용이다",
+        ),
+    ],
+)
+def test_value_only_fields_are_not_merged_when_the_condition_differs(
+    body_condition, pdf_condition
+):
+    output = run_two_sources([body_condition], [pdf_condition], refine=False)
+
+    assert [r.source_quote for r in output.requirements] == [
+        body_condition["sourceQuote"],
+        pdf_condition["sourceQuote"],
+    ]
+
+
+# ---------- 제외 제목: 제외라는 말이 목록 제목에만 있는 항목 ----------
+
+EXCLUSION_BODY = (
+    "□ 지원자격 1) 3학년 이상 재학생 2) 외국인 유학생 "
+    "□ 선발제외대상 1) 2026-2학기 현재 휴학생, 초과학기생 2) 재외국민 "
+    "□ 제출서류 1) 신청서"
+)
+LEAVE_QUOTE = "2026-2학기 현재 휴학생, 초과학기생"
+EXCLUSION_CONDITIONS = [
+    cond("3학년 이상 재학생", "grade", "GTE", 3, description="3학년 이상"),
+    cond("외국인 유학생", description="외국인 유학생"),
+    cond(LEAVE_QUOTE, "enrollmentStatus", description=LEAVE_QUOTE),
+    cond("재외국민", description="재외국민"),
+]
+
+
+def test_item_under_an_exclusion_title_is_described_with_that_title(caplog):
+    llm = FakeLlmClient([EXCLUSION_CONDITIONS])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(EXCLUSION_BODY))
+
+    assert [(r.description, r.required, r.priority) for r in output.requirements] == [
+        ("3학년 이상", True, 2),
+        # 지원자격 아래의 대상 집단은 1등급이다.
+        ("외국인 유학생", True, 1),
+        (f"선발제외대상: {LEAVE_QUOTE}", True, 2),
+        # 제외 제목 아래에서는 대상 집단 낱말이 있어도 1등급으로 올리지 않는다.
+        ("선발제외대상: 재외국민", True, 2),
+    ]
+    assert [r.source_quote for r in output.requirements] == [
+        item["sourceQuote"] for item in EXCLUSION_CONDITIONS
+    ]
+    # 설명만 고친 것이다. 빠진 조건이 아니고 계약에도 맞는다.
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+    # 로그에는 규칙 이름과 개수만 남는다.
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "exclusion_title:2" in logs
+    assert "선발제외대상" not in logs
+    assert "휴학생" not in logs
+
+
+def test_exclusion_title_rule_is_part_of_the_postprocess_switch():
+    output = make_extractor(FakeLlmClient([EXCLUSION_CONDITIONS]), refine=False)(
+        body_input(EXCLUSION_BODY)
+    )
+
+    assert [r.description for r in output.requirements] == [
+        item["description"] for item in EXCLUSION_CONDITIONS
+    ]
+
+
+def test_value_condition_under_an_exclusion_title_in_an_attachment_becomes_text():
+    quote = "전체 평점이 3.0(4.5 기준)에 미달하는 학생"
+    source = hwp_source("3001", f"장학생 결격 사유\n○ {quote}\n○ 휴학한 학생")
+    llm = FakeLlmClient(
+        [[cond(quote, "cumulativeGpa", "LTE", 3.0, scale=4.5, description="평점 3.0 이상")]]
+    )
+
+    output = make_extractor(llm)(make_input(source))
+
+    [requirement] = output.requirements
+    assert (requirement.operator, requirement.expected_value, requirement.gpa_scale) == (
+        "TEXT",
+        None,
+        None,
+    )
+    assert requirement.description == f"장학생 결격 사유: {quote}"
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, {"3001"}).rejected == []
+
+
+def test_item_that_also_appears_under_a_qualification_title_is_left_alone():
+    body = "□ 지원자격 - 차상위계층 □ 지원불가 - 차상위계층"
+    llm = FakeLlmClient([[cond("차상위계층", "incomeBracket", description="차상위계층")]])
+
+    output = make_extractor(llm)(body_input(body))
+
+    assert [r.description for r in output.requirements] == ["차상위계층"]
+
+
+def test_each_source_is_checked_against_its_own_titles():
+    # 같은 인용문이 본문에서는 지원자격 아래, 첨부에서는 제외 제목 아래에 있다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 지원자격": [[cond("졸업예정자", description="졸업예정자")]],
+            "2. 제외대상": [
+                [cond("졸업예정자", "enrollmentStatus", description="졸업예정자")]
+            ],
+        }
+    )
+    sources = [
+        body_source("□ 지원자격 - 졸업예정자"),
+        pdf_source("3001", ["2. 제외대상\n가. 졸업예정자"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.description, r.source_location) for r in output.requirements] == [
+        ("졸업예정자", None),
+        ("제외대상: 졸업예정자", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
+def test_exclusion_item_is_kept_next_to_the_same_quote_from_the_body():
+    # 본문의 "재학생"은 자격이고 첨부의 "재학생"은 제외 대상이다. 첨부의 값 조건은 제외 제목 규칙이
+    # TEXT로 낮추므로 구조와 인용문이 본문 것과 같아진다. 뜻이 반대라 하나로 합치지 않는다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 지원자격": [
+                [cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]
+            ],
+            "2. 제외대상": [
+                [cond("재학생", "enrollmentStatus", "EQ", "ENROLLED", description="재학생")]
+            ],
+        }
+    )
+    sources = [
+        body_source("□ 지원자격 - 재학생"),
+        pdf_source("3001", ["2. 제외대상\n가. 재학생"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.operator, r.description, r.source_location) for r in output.requirements] == [
+        ("TEXT", "재학생이어야 한다", None),
+        ("TEXT", "제외대상: 재학생", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
+def test_exclusion_item_described_in_a_sentence_is_kept_too():
+    # 모델이 설명을 이미 부정문으로 쓰면 제목을 붙이지 않는다. 그때도 제외 조건으로 알아본다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 지원자격": [
+                [cond("재학생", "enrollmentStatus", description="재학생이어야 한다")]
+            ],
+            "2. 제외대상": [
+                [
+                    cond(
+                        "재학생",
+                        "enrollmentStatus",
+                        "EQ",
+                        "ENROLLED",
+                        description="재학생은 지원할 수 없다",
+                    )
+                ]
+            ],
+        }
+    )
+    sources = [
+        body_source("□ 지원자격 - 재학생"),
+        pdf_source("3001", ["2. 제외대상\n가. 재학생"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [r.description for r in output.requirements] == [
+        "재학생이어야 한다",
+        "재학생은 지원할 수 없다",
+    ]
+
+
+def test_same_exclusion_item_in_the_body_and_an_attachment_is_still_merged():
+    # 둘 다 제외 조건이면 같은 조건의 사본이다. 본문 것 하나만 남긴다.
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 선발제외대상": [[cond("휴학생", "enrollmentStatus", description="휴학생")]],
+            "2. 제외대상": [[cond("휴학생", "enrollmentStatus", description="휴학생")]],
+        }
+    )
+    sources = [
+        body_source("□ 선발제외대상 - 휴학생"),
+        pdf_source("3001", ["2. 제외대상\n가. 휴학생"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.description, r.source_location) for r in output.requirements] == [
+        ("선발제외대상: 휴학생", None)
+    ]
 
 
 RULE_EXAMPLES = [
@@ -1163,3 +1645,357 @@ def test_refine_off_keeps_listed_eq_conditions():
     output = make_extractor(llm, refine=False)(body_input(COUNTRY_BODY))
 
     assert [r.operator for r in output.requirements] == ["GTE", *["EQ"] * 6]
+
+
+# ---------- 신청 기간: LLM은 구절만 고르고, 대조를 통과한 구절에서 코드가 날짜를 읽는다 ----------
+
+PERIOD_QUOTE = "2026. 11. 24.(화) 09:00 ~ 12. 8.(화) 18:00"
+PERIOD_BODY = f"지원 자격: 3학년 이상. 신청기간: {PERIOD_QUOTE} 접수방법: 이메일"
+PERIOD = ApplicationPeriod(start=date(2026, 11, 24), end=date(2026, 12, 8), text=PERIOD_QUOTE)
+ATTACHMENT_QUOTE = "2026년 11월 20일(금) ~ 2026년 12월 4일(금)"
+ATTACHMENT_PERIOD = ApplicationPeriod(
+    start=date(2026, 11, 20), end=date(2026, 12, 4), text=ATTACHMENT_QUOTE
+)
+NO_DATE_QUOTE = "예산 소진 시까지 수시 접수"
+
+
+def body_and_attachment(body_text: str, attachment_text: str, **options):
+    """본문과 첨부 하나. 가짜 LLM은 "본문 표식", "첨부 표식"으로 조각을 가린다."""
+    return make_input(
+        body_source(f"본문 표식 {body_text}"),
+        hwp_source("3002", f"첨부 표식 {attachment_text}"),
+        **options,
+    )
+
+
+def period_llm(body_quote: object, attachment_quote: object) -> FakeLlmClient:
+    return FakeLlmClient(
+        by_marker={
+            "본문 표식": [answer([], body_quote)],
+            "첨부 표식": [answer([], attachment_quote)],
+        }
+    )
+
+
+def test_period_quote_from_the_llm_becomes_the_application_period():
+    llm = FakeLlmClient([answer([GRADE], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.application_period == PERIOD
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert output.requirements_complete is True
+
+
+def test_period_quote_that_is_not_in_the_source_is_discarded(caplog):
+    # 모델이 날짜를 고쳐 썼다(12. 8. → 12. 18.). 원문에 없는 구절에서는 날짜를 읽지 않는다.
+    llm = FakeLlmClient([answer([GRADE], "2026. 11. 24.(화) 09:00 ~ 12. 18.(화) 18:00")])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.application_period is None
+    # 신청 기간을 못 얻은 것은 조건을 빠짐없이 뽑았는지와 관계없다.
+    assert output.requirements_complete is True
+    assert [r.field for r in output.requirements] == ["grade"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuote=not_found" in logs
+    assert "periodQuotes=0 periodQuotesDropped=1 period=none" in logs
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(
+            json.dumps({"conditions": [GRADE]}, ensure_ascii=False), id="키 없음(v3 모양)"
+        ),
+        pytest.param(answer([GRADE], None), id="null"),
+        pytest.param(answer([GRADE], ""), id="빈 문자열"),
+        pytest.param(answer([GRADE], " \n "), id="공백뿐"),
+        pytest.param(answer([GRADE], 20261124), id="숫자"),
+        pytest.param(answer([GRADE], [PERIOD_QUOTE]), id="배열"),
+        pytest.param(answer([GRADE], {"text": PERIOD_QUOTE}), id="객체"),
+    ],
+)
+def test_missing_or_non_text_period_quote_means_no_period_and_is_not_a_failure(response, caplog):
+    llm = FakeLlmClient([response])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.application_period is None
+    assert output.requirements_complete is True
+    assert [r.field for r in output.requirements] == ["grade"]
+    assert len(llm.calls) == 1  # 다시 부르지 않는다
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "LLM 호출 실패" not in logs
+    assert "periodQuote=none" in logs
+    assert "periodQuotes=0 periodQuotesDropped=0 period=none" in logs
+
+
+def test_body_candidate_is_used_before_an_attachment_candidate():
+    analysis_input = body_and_attachment(f"신청기간: {PERIOD_QUOTE}", f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(PERIOD_QUOTE, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == PERIOD
+
+
+def test_attachment_candidate_is_used_when_the_body_has_none():
+    analysis_input = body_and_attachment("지원 자격 안내", f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(None, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == ATTACHMENT_PERIOD
+
+
+def test_first_candidate_with_a_readable_date_wins_over_an_earlier_one_without():
+    analysis_input = body_and_attachment(NO_DATE_QUOTE, f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(NO_DATE_QUOTE, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == ATTACHMENT_PERIOD
+
+
+def test_without_any_readable_date_the_first_candidate_is_kept_as_text_only():
+    analysis_input = body_and_attachment(NO_DATE_QUOTE, "접수 일정은 추후 공지")
+
+    output = make_extractor(period_llm(NO_DATE_QUOTE, "추후 공지"))(analysis_input)
+
+    assert output.application_period == ApplicationPeriod(start=None, end=None, text=NO_DATE_QUOTE)
+
+
+def test_period_quote_is_checked_against_its_own_source_only():
+    # 본문 호출이 첨부에만 있는 구절을 돌려주면 버린다.
+    analysis_input = body_and_attachment("지원 자격 안내", f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(ATTACHMENT_QUOTE, None))(analysis_input)
+
+    assert output.application_period is None
+
+
+def test_period_text_is_returned_with_normalized_whitespace():
+    body = "신청기간:\n2026. 11. 24.(화)   09:00 ~\n12. 8.(화) 18:00"
+    llm = FakeLlmClient([answer([], "2026. 11. 24.(화) 09:00 ~\n12. 8.(화) 18:00")])
+
+    output = make_extractor(llm)(body_input(body))
+
+    assert output.application_period == PERIOD
+
+
+def test_quote_with_several_periods_keeps_the_text_but_no_dates():
+    # 1차·2차처럼 날짜가 셋 이상이면 어느 것이 마감인지 정하지 않는다. 원문만 남긴다.
+    quote = "1차 2026. 11. 2. ~ 11. 6. / 2차 2026. 12. 1. ~ 12. 4."
+    llm = FakeLlmClient([answer([], quote)])
+
+    output = make_extractor(llm)(body_input(f"신청기간: {quote}"))
+
+    assert output.application_period == ApplicationPeriod(start=None, end=None, text=quote)
+
+
+@pytest.mark.parametrize(
+    ("quote", "published", "expected"),
+    [
+        pytest.param(
+            "12. 1. ~ 12. 18.",
+            date(2026, 11, 20),
+            (date(2026, 12, 1), date(2026, 12, 18)),
+            id="게시월 뒤의 달은 게시일의 해",
+        ),
+        pytest.param(
+            "1. 5. ~ 1. 15.",
+            date(2026, 12, 20),
+            (date(2027, 1, 5), date(2027, 1, 15)),
+            id="게시월보다 앞선 달은 다음 해",
+        ),
+    ],
+)
+def test_year_comes_from_the_published_date_when_the_quote_has_none(quote, published, expected):
+    llm = FakeLlmClient([answer([], quote)])
+    analysis_input = body_input(f"신청기간: {quote}", published_date=published)
+
+    period = make_extractor(llm)(analysis_input).application_period
+
+    assert (period.start, period.end, period.text) == (*expected, quote)
+
+
+def test_without_published_date_the_title_year_counts_only_when_a_weekday_confirms_it():
+    title = "2026년 2학기 장학생 선발"
+
+    def run(quote: str) -> ApplicationPeriod:
+        llm = FakeLlmClient([answer([], quote)])
+        return make_extractor(llm)(
+            body_input(f"접수 마감: {quote}", title=title)
+        ).application_period
+
+    # 2026-12-18은 금요일이다. 요일이 맞는 해가 하나뿐이라 그 해로 읽는다.
+    assert run("12월 18일(금)까지") == ApplicationPeriod(
+        start=None, end=date(2026, 12, 18), text="12월 18일(금)까지"
+    )
+    # 요일이 없으면 연도를 확인할 수 없다. 제목의 연도를 쓰지 않고 원문만 남긴다.
+    assert run("12월 18일까지") == ApplicationPeriod(start=None, end=None, text="12월 18일까지")
+
+
+def test_period_from_one_source_survives_a_failed_call_on_another():
+    llm = FakeLlmClient(
+        by_marker={
+            "본문 표식": [answer([], PERIOD_QUOTE)],
+            "첨부 표식": [llm_error(LlmErrorKind.TIMEOUT)],
+        }
+    )
+    analysis_input = body_and_attachment(f"신청기간: {PERIOD_QUOTE}", "첨부 내용")
+
+    output = make_extractor(llm)(analysis_input)
+
+    assert output.application_period == PERIOD
+    assert output.requirements_complete is False  # 첨부 조각의 조건을 못 뽑았다
+
+
+def test_dropped_condition_lowers_complete_but_keeps_the_period():
+    llm = FakeLlmClient([answer([cond("원문에 없는 인용문")], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.requirements_complete is False
+    assert output.requirements == []
+    assert output.application_period == PERIOD
+
+
+def test_period_quote_is_not_turned_into_a_condition():
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(PERIOD_BODY))
+
+    assert output.requirements == []
+    assert output.requirements_complete is True
+    assert output.application_period == PERIOD
+
+
+def test_period_logs_have_kinds_and_counts_but_no_quote_text(caplog):
+    analysis_input = body_and_attachment(f"신청기간: {PERIOD_QUOTE}", "첨부 내용")
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(period_llm(PERIOD_QUOTE, "원문에 없는 기간"))(analysis_input)
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "documentId=- part=1/1" in logs and "periodQuote=found" in logs
+    assert "periodQuote=not_found" in logs
+    assert "periodQuotes=1 periodQuotesDropped=1 period=dates" in logs
+    for text in (PERIOD_QUOTE, "11. 24.", "12. 8.", "원문에 없는 기간", "신청기간"):
+        assert text not in logs
+
+
+# ---------- 신청 기간 항목에 적힌 구절인지 확인 (period_label.py) ----------
+# 구절이 있는 줄에도 목록의 제목에도 신청·접수·모집·지원·추천이 없으면 신청 기간으로 쓰지 않는다.
+# 그런 구절의 원문을 남길지는 KEEP_UNLABELED_PERIOD_TEXT가 정한다. 두 값을 모두 확인한다.
+
+UNLABELED_QUOTE = "2026. 9. 4.(금), 12:00까지"
+UNLABELED_BODY = (
+    "□ 2026-2학기 근로장학생 '참여 확인서' 제출 (필수) "
+    f"1. 제출방법: 온라인 양식 작성 2. 제출기한: {UNLABELED_QUOTE} * 기한 엄수"
+)
+
+
+@pytest.fixture
+def keep_unlabeled_text(monkeypatch, request):
+    monkeypatch.setattr(extractor_module, "KEEP_UNLABELED_PERIOD_TEXT", request.param)
+    return request.param
+
+
+drop_unlabeled = pytest.mark.parametrize("keep_unlabeled_text", [False], indirect=True)
+keep_text_of_unlabeled = pytest.mark.parametrize("keep_unlabeled_text", [True], indirect=True)
+either_way = pytest.mark.parametrize("keep_unlabeled_text", [False, True], indirect=True)
+
+
+@drop_unlabeled
+def test_unlabeled_quote_means_no_period(keep_unlabeled_text, caplog):
+    llm = FakeLlmClient([answer([GRADE], UNLABELED_QUOTE)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(f"3학년 이상 {UNLABELED_BODY}"))
+
+    assert output.application_period is None
+    # 신청 기간을 쓰지 않은 것은 조건을 빠짐없이 뽑았는지와 관계없다.
+    assert output.requirements_complete is True
+    assert [r.field for r in output.requirements] == ["grade"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuote=unlabeled" in logs
+    assert "periodQuotes=1 periodQuotesDropped=0 period=none periodQuotesUnlabeled=1" in logs
+    for text in (UNLABELED_QUOTE, "9. 4.", "제출기한"):
+        assert text not in logs
+
+
+@keep_text_of_unlabeled
+def test_unlabeled_quote_keeps_its_text_without_dates(keep_unlabeled_text, caplog):
+    llm = FakeLlmClient([answer([], UNLABELED_QUOTE)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(UNLABELED_BODY))
+
+    assert output.application_period == ApplicationPeriod(
+        start=None, end=None, text=UNLABELED_QUOTE
+    )
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuotes=1 periodQuotesDropped=0 period=text periodQuotesUnlabeled=1" in logs
+
+
+@either_way
+def test_labeled_attachment_quote_is_used_when_the_body_quote_is_unlabeled(keep_unlabeled_text):
+    analysis_input = body_and_attachment(UNLABELED_BODY, f"접수: {ATTACHMENT_QUOTE}")
+
+    output = make_extractor(period_llm(UNLABELED_QUOTE, ATTACHMENT_QUOTE))(analysis_input)
+
+    assert output.application_period == ATTACHMENT_PERIOD
+
+
+@drop_unlabeled
+def test_labeled_text_only_quote_is_used_when_the_body_quote_is_unlabeled(keep_unlabeled_text):
+    analysis_input = body_and_attachment(UNLABELED_BODY, NO_DATE_QUOTE)
+
+    output = make_extractor(period_llm(UNLABELED_QUOTE, NO_DATE_QUOTE))(analysis_input)
+
+    assert output.application_period == ApplicationPeriod(start=None, end=None, text=NO_DATE_QUOTE)
+
+
+@keep_text_of_unlabeled
+def test_first_quote_in_source_order_is_the_text_when_no_date_is_read(keep_unlabeled_text):
+    # 날짜를 낸 구절이 없다. 원문은 출처 순서의 첫 구절(본문)을 남긴다.
+    analysis_input = body_and_attachment(UNLABELED_BODY, NO_DATE_QUOTE)
+
+    output = make_extractor(period_llm(UNLABELED_QUOTE, NO_DATE_QUOTE))(analysis_input)
+
+    assert output.application_period == ApplicationPeriod(
+        start=None, end=None, text=UNLABELED_QUOTE
+    )
+
+
+@either_way
+def test_quote_under_a_labeled_list_title_is_used(keep_unlabeled_text):
+    # 구절 앞에는 붙임표뿐이지만 목록의 제목("1) 1차 온라인 접수")에 낱말이 있다.
+    body = f"3. 선발 일정 1) 1차 온라인 접수 - {PERIOD_QUOTE} 2) 2차 우편 접수 - 추후 안내"
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+
+    output = make_extractor(llm)(body_input(body))
+
+    assert output.application_period == PERIOD
+
+
+@either_way
+def test_labeled_quote_is_reported_as_found_in_the_logs(keep_unlabeled_text, caplog):
+    llm = FakeLlmClient([answer([], PERIOD_QUOTE)])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input(PERIOD_BODY))
+
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "periodQuote=found" in logs
+    assert "periodQuotes=1 periodQuotesDropped=0 period=dates periodQuotesUnlabeled=0" in logs
+
+
+def test_llm_schema_asks_for_the_period_quote_after_the_conditions():
+    llm = FakeLlmClient()
+
+    make_extractor(llm)(body_input())
+
+    (call,) = llm.calls
+    assert list(call.json_schema["properties"]) == ["conditions", "applicationPeriodQuote"]

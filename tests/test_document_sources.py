@@ -1,6 +1,7 @@
 """요청 → 출처별 텍스트(SourceLoader)와 공백 정규화를 확인한다. 가짜 S3만 쓴다."""
 
 import logging
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -377,3 +378,93 @@ def test_logs_have_counts_and_timings_but_no_text_or_object_key(files, temp_root
     assert "secret" not in log
     assert "지원 자격" not in log
     assert "k/missing.pdf" not in log
+
+
+# ---------- 게시일과 제목: 신청 기간의 연도를 정할 때만 쓰는 참고 값 ----------
+
+SOURCES_LOGGER = "src.service.modules.document_analysis.sources"
+
+
+def request_with(**fields) -> DocumentAnalysisRequest:
+    return DocumentAnalysisRequest.model_validate(
+        {"scholarshipId": "1001", "scholarshipVersion": 2, "sourceText": BODY, "documents": []}
+        | fields
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-11-20", date(2026, 11, 20)),
+        (" 2026-11-20 ", date(2026, 11, 20)),
+        ("2028-02-29", date(2028, 2, 29)),
+    ],
+)
+def test_published_date_is_passed_to_the_analysis_input_as_a_date(
+    temp_root, caplog, value, expected
+):
+    with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
+        result = loader_with(FakeStore(), temp_root).load(request_with(publishedDate=value))
+
+    assert result.published_date == expected
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["2026/11/20", "2026.11.20", "20261120", "2026-02-30", "2026-11-20T09:00:00", "", "어제"],
+)
+def test_published_date_in_another_form_is_ignored_with_a_warning(temp_root, caplog, value):
+    with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
+        result = loader_with(FakeStore(), temp_root).load(request_with(publishedDate=value))
+
+    # 게시일은 참고 값이다. 형식이 틀려도 본문은 그대로 읽는다.
+    assert result.published_date is None
+    assert [source.kind for source in result.sources] == [SourceKind.BODY]
+    (record,) = caplog.records
+    assert "publishedDate 형식 오류" in record.getMessage()
+    assert "scholarshipId=1001 version=2" in record.getMessage()
+
+
+@pytest.mark.parametrize("fields", [{}, {"publishedDate": None, "title": None}])
+def test_missing_published_date_and_title_are_none_without_a_warning(temp_root, caplog, fields):
+    with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
+        result = loader_with(FakeStore(), temp_root).load(request_with(**fields))
+
+    assert (result.published_date, result.title) == (None, None)
+    assert caplog.records == []
+
+
+def test_non_text_published_date_and_title_do_not_reject_the_request(temp_root):
+    request = request_with(publishedDate=20261120, title=["2026년 장학생 선발"])
+
+    result = loader_with(FakeStore(), temp_root).load(request)
+
+    assert (result.published_date, result.title) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026년 2학기 장학생 선발", "2026년 2학기 장학생 선발"),
+        ("  장학 공고\n", "장학 공고"),
+        ("   ", None),
+    ],
+)
+def test_title_is_passed_trimmed_and_a_blank_title_is_none(temp_root, value, expected):
+    result = loader_with(FakeStore(), temp_root).load(request_with(title=value))
+
+    assert result.title == expected
+
+
+def test_title_and_published_date_are_not_logged(temp_root, caplog):
+    secret_title = "제목-표식-51ab7e"
+
+    with caplog.at_level(logging.DEBUG):
+        loader_with(FakeStore(), temp_root).load(
+            request_with(title=secret_title, publishedDate="2026/11/20")
+        )
+
+    assert "publishedDate 형식 오류" in caplog.text
+    assert secret_title not in caplog.text
+    assert "2026/11/20" not in caplog.text

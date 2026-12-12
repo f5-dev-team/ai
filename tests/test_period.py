@@ -7,8 +7,10 @@ from datetime import date
 
 import pytest
 
+from src.service.modules.document_analysis import period_label
 from src.service.modules.document_analysis.contract_validator import validate_application_period
 from src.service.modules.document_analysis.period import (
+    SHORT_YEARS,
     ApplicationPeriod,
     choose_period,
     parse_period,
@@ -119,6 +121,54 @@ def test_day_only_end_that_may_not_be_a_date_is_not_guessed(quote):
     assert start in (None, date(2026, 12, 1), date(2026, 12, 28))
 
 
+# ---------- 작은따옴표 없이 적은 두 자리 연도 ----------
+
+
+@pytest.mark.parametrize(
+    ("quote", "start", "end"),
+    [
+        ("26.12.1. ~ 26.12.10.", date(2026, 12, 1), date(2026, 12, 10)),
+        ("26. 3. 2.(월) ~ 3. 20.(금)", date(2026, 3, 2), date(2026, 3, 20)),
+        ("25. 12. 5.(금)까지", None, date(2025, 12, 5)),
+        ("20. 1. 2. ~ 39. 1. 5.", date(2020, 1, 2), date(2039, 1, 5)),
+    ],
+)
+def test_two_digit_year_without_an_apostrophe_is_read(quote, start, end):
+    assert dates(quote) == (start, end)
+
+
+def test_two_digit_year_is_used_instead_of_the_published_year():
+    # 게시일이 기간보다 뒤여도 구절에 적힌 연도를 따른다. 연도를 버리면 3월이 다음 해가 된다.
+    published = date(2026, 4, 1)
+
+    assert dates("26. 3. 2. ~ 3. 20.", published=published) == (
+        date(2026, 3, 2),
+        date(2026, 3, 20),
+    )
+    assert dates("3. 2. ~ 3. 20.", published=published) == (date(2027, 3, 2), date(2027, 3, 20))
+
+
+@pytest.mark.parametrize(
+    ("quote", "end"),
+    [
+        # 20~39가 아니면 연도로 보지 않는다. 뒤의 월·일만 읽고 연도는 게시일에서 정한다.
+        ("19. 3. 2.까지", date(2026, 3, 2)),
+        ("40. 3. 2.까지", date(2026, 3, 2)),
+        # 뒤에 월과 일이 함께 오지 않으면 연도가 아니다. "3. 20."이 날짜이고 "18. 00"은 시각이다.
+        ("3. 20. 18. 00까지", date(2026, 3, 20)),
+        # 네 자리 연도 앞의 두 자리 수는 연도가 아니다(목록 번호).
+        ("21. 2026. 3. 2.까지", date(2026, 3, 2)),
+    ],
+)
+def test_other_two_digit_numbers_are_not_a_year(quote, end):
+    assert dates(quote, published=date(2026, 1, 10)) == (None, end)
+
+
+def test_two_digit_year_range_is_shared_with_the_label_check():
+    assert period_label.SHORT_YEARS is SHORT_YEARS
+    assert (SHORT_YEARS.start, SHORT_YEARS.stop) == (20, 40)
+
+
 # ---------- 날짜가 하나인 구절 ----------
 
 
@@ -151,6 +201,34 @@ def test_single_date_followed_by_a_start_mark_is_the_start(quote):
     assert dates(quote) == (date(2026, 3, 2), None)
 
 
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "신청 시작: 2026. 3. 2.",
+        "접수 시작일 2026.3.2.(월)",
+        "2026. 3. 2.(월) 접수 시작",
+        "2026. 3. 2.(월) 오전 10시부터",
+    ],
+)
+def test_single_date_with_a_start_word_is_the_start(quote):
+    assert dates(quote) == (date(2026, 3, 2), None)
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        # "부터"가 날짜 앞에 있으면 그 날짜는 마감이다.
+        "공고일부터 2026. 12. 18.(금)",
+        # "까지"나 "마감"이 있으면 "시작"이 있어도 마감이다.
+        "접수 시작 후 2026. 12. 18. 마감",
+        "접수 시작일과 관계없이 2026. 12. 18.(금)까지",
+        "공고일부터 2026. 12. 18.(금)까지",
+    ],
+)
+def test_single_date_with_an_end_word_stays_the_deadline(quote):
+    assert dates(quote) == (None, date(2026, 12, 18))
+
+
 # ---------- 날짜로 읽지 않는 것 ----------
 
 
@@ -165,7 +243,6 @@ def test_single_date_followed_by_a_start_mark_is_the_start(quote):
         "10시 ~ 17시",
         "2026학년도 2학기",
         "12월 중",
-        "26.12.1. ~ 26.12.10.",  # 따옴표 없는 2자리 연도는 읽지 않는다
     ],
 )
 def test_quote_without_a_date_keeps_only_the_text(quote):

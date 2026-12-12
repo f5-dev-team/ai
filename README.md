@@ -96,6 +96,21 @@ curl http://localhost:8000/api/ai/document-analyses/doc-...
 - 서버 로그에는 호출별 시간, 입력·출력 토큰 수, 뽑은 조건 수, 빠진 조건 수와 이유, 후처리가 뺀 수(`noiseDropped`), 규칙별 적용 수(`refined`), 공고 단위 규칙으로 합쳐져 줄어든 수(`merged`)가 남습니다. 공고 본문, 인용문, API 키는 남기지 않습니다.
 - 테스트는 가짜 LLM만 쓰고 실제 API를 부르지 않습니다(`tests/conftest.py`가 `LLM_PROVIDER=mock`으로 고정합니다).
 
+### 신청 기간
+
+- 응답의 `applicationStartAt`, `applicationEndAt`, `applicationPeriodText`는 공고에 적힌 신청 기간입니다. LLM은 구절만 고르고, 그 구절이 출처에 글자 그대로 있을 때 코드가 날짜를 읽습니다(`document_analysis/period.py`).
+- 신청·접수·모집·지원·추천 항목(예: `신청기간:`)에 적힌 구절만 씁니다(`document_analysis/period_label.py`). 서류 보완 마감처럼 다른 항목의 날짜는 쓰지 않습니다.
+- 그런 구절을 찾지 못하면 세 값 모두 `null`입니다. 구절은 찾았지만 날짜를 읽지 못하면 `applicationPeriodText`만 채우고, 마감일만 적혀 있으면 `applicationStartAt`은 `null`입니다.
+- 연도가 없는 날짜는 요청의 `publishedDate`(게시일)로 연도를 정합니다. 신청 기간은 `requirementsComplete`에 영향을 주지 않습니다.
+
+```json
+{
+  "applicationStartAt": "2026-11-24",
+  "applicationEndAt": "2026-12-08",
+  "applicationPeriodText": "2026. 11. 24.(화) 09:00 ~ 12. 8.(화) 18:00"
+}
+```
+
 ### 입력(본문과 첨부)
 
 - 본문(`sourceText`)과 첨부(`documents[].objectKey`)를 출처별 텍스트로 읽습니다(`document_analysis/sources.py`). 첨부는 S3에서 임시 폴더로 받아 읽고, 끝나면 지웁니다.

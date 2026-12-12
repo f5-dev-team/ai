@@ -6,7 +6,7 @@
 날짜는 비우고 원문(text)만 남긴다.
 
 연도를 정하는 순서
-1. 구절에 적힌 연도("2026.", "2026년", "’26.")
+1. 구절에 적힌 연도("2026.", "2026년", "’26.", "26. 3. 2."의 26)
 2. 범위에서 한쪽에만 연도가 있으면 다른 쪽은 그 연도를 따른다. 마감이 시작보다 앞서면 다음 해
 3. 게시일의 연도. 날짜의 월이 게시월보다 앞서면 다음 해
 4. 게시일이 없으면 제목(없으면 본문)에 적힌 연도와 그 전 해 가운데, 구절의 요일이 맞는 해
@@ -26,6 +26,10 @@ from datetime import date
 MAX_GAP_CHARS = 30
 
 _APOSTROPHE = r"[’‘'`´′]"
+# 작은따옴표 없이 적은 두 자리 연도("26. 3. 2.")로 읽는 범위. 20~39는 월이 될 수 없는 수다.
+# 바로 뒤에 월과 일이 점으로 이어질 때만 연도로 본다. period_label.py도 같은 범위를 쓴다.
+SHORT_YEARS = range(20, 40)
+_SHORT_YEAR = "|".join(str(year) for year in SHORT_YEARS)
 _WEEKDAYS = "월화수목금토일"  # date.weekday() 순서(월요일 0)
 _WEEKDAY = rf"(?:\s*[(（\[]\s*(?P<weekday>[{_WEEKDAYS}])(?:요일)?\s*[)）\]])?"
 _DATE = re.compile(
@@ -39,8 +43,12 @@ _DATE = re.compile(
         # 2026-12-01 (하이픈은 4자리 연도가 있을 때만 날짜로 본다)
         (?P<iy>20\d{{2}})\s*-\s*(?P<im>\d{{1,2}})\s*-\s*(?P<id>\d{{1,2}})
       |
-        # 2026. 12. 1., ’26.12.1., 12.1., 12/1
-        (?:(?P<ny>20\d{{2}})\s*[./]\s*|{_APOSTROPHE}\s*(?P<nyy>\d{{2}})\s*[./]\s*)?
+        # 2026. 12. 1., ’26.12.1., 26. 12. 1., 12.1., 12/1
+        (?:
+            (?P<ny>20\d{{2}})\s*[./]\s*
+          | {_APOSTROPHE}\s*(?P<nyy>\d{{2}})\s*[./]\s*
+          | (?P<nby>{_SHORT_YEAR})\s*\.\s*(?=\d{{1,2}}\s*\.\s*\d)
+        )?
         (?P<nm>\d{{1,2}})\s*[./]\s*(?P<nd>\d{{1,2}})
     )
     (?!\d)
@@ -56,6 +64,8 @@ _DAY_ONLY_END = re.compile(
     rf"(?:일(?!간|\s*(?:이내|동안|전|후))|\.(?=\s*[(（\[])){_WEEKDAY}"
 )
 _RANGE_MARK = re.compile(r"[~∼～〜\-–—]|부터")
+# 날짜 하나짜리 구절에서 그 날짜가 마감이라는 표지. 있으면 "시작"이 있어도 마감으로 읽는다.
+_END_WORD = re.compile(r"까지|마감")
 # 날짜 하나 뒤에 오면 그 날짜가 시작이라는 표지. 사이에 시각("10:00", "9시 30분")이 올 수 있다.
 _START_MARK = re.compile(
     r"\s*(?:\d{1,2}\s*(?::\s*\d{2}|시(?:\s*\d{1,2}\s*분)?)\s*)?(?:부터|이후|[~∼～〜])"
@@ -137,6 +147,11 @@ def choose_period(
     return first or ApplicationPeriod()
 
 
+def date_spans(text: str) -> list[tuple[int, int]]:
+    """글에서 날짜로 읽히는 부분의 위치(시작, 끝). 날짜 안의 숫자를 목록 번호와 구분할 때 쓴다."""
+    return [(token.start, token.end) for token in _tokens(text)]
+
+
 def _read_dates(
     text: str, published: date | None, hint_years: Sequence[int]
 ) -> tuple[date | None, date | None]:
@@ -156,11 +171,22 @@ def _read_dates(
                 return None, None
             return _resolve(token, second, published, hint_years)
         only, _ = _resolve(token, None, published, hint_years)
-        if _START_MARK.match(tail):
+        if _START_MARK.match(tail) or _is_start_only(text, tail):
             return only, None
         return None, only
     # 0개, 또는 3개 이상(1차·2차 모집, 다른 날짜가 섞인 구절)
     return None, None
+
+
+def _is_start_only(text: str, tail: str) -> bool:
+    """날짜 하나짜리 구절이 시작일을 말하는지: "접수 시작 9. 1.", "9. 1.(월) 오전 10시부터".
+
+    "부터"는 날짜 뒤에 있을 때만 본다("공고일부터 9. 20."의 날짜는 마감이다).
+    "까지"나 "마감"이 있으면 마감으로 읽는다.
+    """
+    if _END_WORD.search(text):
+        return False
+    return "시작" in text or "부터" in tail
 
 
 def _tokens(text: str) -> list[_Token]:
@@ -180,7 +206,7 @@ def _tokens(text: str) -> list[_Token]:
 def _to_token(match: re.Match[str]) -> _Token | None:
     groups = match.groupdict()
     year_text = groups["ky"] or groups["iy"] or groups["ny"]
-    short_year = groups["kyy"] or groups["nyy"]
+    short_year = groups["kyy"] or groups["nyy"] or groups["nby"]
     month = int(groups["km"] or groups["im"] or groups["nm"])
     day = int(groups["kd"] or groups["id"] or groups["nd"])
     if not (1 <= month <= 12 and 1 <= day <= 31):

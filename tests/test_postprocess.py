@@ -423,6 +423,126 @@ def test_refine_does_not_change_its_input(requirement):
     assert requirement == before
 
 
+# ---- 제외 제목 아래의 항목(규칙 6): 제외라는 말이 제목에만 있다
+
+TITLE = "선발제외대상"
+LEAVE = "2026-2학기 현재 휴학생, 초과학기생"
+
+
+def test_item_under_an_exclusion_title_gets_the_title_in_its_description():
+    # 운영 37번: 설명이 인용문 그대로라 화면에 필요한 조건처럼 보였다.
+    requirement = req(LEAVE, "enrollmentStatus", description=LEAVE)
+
+    refined = refine(requirement, exclusion_title=TITLE)
+
+    assert refined.rules == (Rule.EXCLUSION_TITLE,)
+    assert refined.requirement == requirement.model_copy(
+        update={"description": "선발제외대상: 2026-2학기 현재 휴학생, 초과학기생"}
+    )
+
+
+@pytest.mark.parametrize("title", [None, ""])
+def test_item_without_an_exclusion_title_is_left_unchanged(title):
+    requirement = req(LEAVE, "enrollmentStatus", description=LEAVE)
+
+    assert refine(requirement, exclusion_title=title) == Refined(requirement, ())
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "휴학생과 초과학기생은 지원할 수 없다",
+        "휴학생, 초과학기생은 선발에서 제외",
+        "휴학생이 아닌 학생",
+    ],
+)
+def test_description_that_already_says_no_is_kept(description):
+    requirement = req(LEAVE, "enrollmentStatus", description=description)
+
+    assert refine(requirement, exclusion_title=TITLE) == Refined(requirement, ())
+
+
+def test_quote_with_its_own_exclusion_mark_is_left_to_the_older_rule():
+    # 인용문에 표지가 있으면 규칙 5가 본다. 제목까지 붙이지 않는다.
+    requirement = req("군 복무 휴학생은 제외", "enrollmentStatus", description="군 복무 휴학생")
+
+    refined = refine(requirement, exclusion_title=TITLE)
+
+    assert refined.rules == (Rule.EXCLUSION_DESCRIPTION,)
+    assert refined.requirement.description == "군 복무 휴학생은 제외"
+
+
+def test_value_condition_under_an_exclusion_title_is_downgraded_to_text():
+    # 60건 63번: "…에 미달하는 학생"이 LTE 값 조건으로 나와 자동 판정이 거꾸로 됐다.
+    quote = "전체 학업성적 평점이 기준 학점 3.0(4.5 기준)에 미달하는 학생"
+    requirement = req(
+        quote, "cumulativeGpa", "LTE", 3.0, scale=4.5, description="평점 3.0 이상이어야 함"
+    )
+
+    refined = refine(requirement, exclusion_title="장학생 결격 사유")
+
+    assert refined.rules == (Rule.EXCLUSION_TITLE,)
+    assert refined.requirement == requirement.model_copy(
+        update={
+            "operator": "TEXT",
+            "expected_value": None,
+            "gpa_scale": None,
+            "description": f"장학생 결격 사유: {quote}",
+        }
+    )
+
+
+def test_value_condition_with_a_negative_description_is_still_downgraded():
+    requirement = req(
+        "휴학생", "enrollmentStatus", "EQ", "ON_LEAVE", description="휴학생은 지원할 수 없다"
+    )
+
+    refined = refine(requirement, exclusion_title=TITLE)
+
+    assert refined.rules == (Rule.EXCLUSION_TITLE,)
+    assert refined.requirement == requirement.model_copy(
+        update={"operator": "TEXT", "expected_value": None}
+    )
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_exclusion_title_rule_keeps_required_as_it_was(required):
+    requirement = req("타 장학금 수혜 학생", required=required, description="타 장학금 수혜 학생")
+
+    refined = refine(requirement, exclusion_title="장학생 결격 사유")
+
+    assert refined.requirement.required is required
+    assert refined.requirement.description == "장학생 결격 사유: 타 장학금 수혜 학생"
+
+
+def test_sentence_that_is_not_a_qualification_is_still_dropped_under_an_exclusion_title():
+    requirement = req("신청서 제출", description="신청서 제출")
+
+    assert refine(requirement, exclusion_title=TITLE) == Refined(None, (Rule.PROCEDURE,))
+
+
+EXCLUSION_TITLE_CASES = [
+    req(LEAVE, "enrollmentStatus", description=LEAVE),
+    req("휴학생", "enrollmentStatus", "EQ", "ON_LEAVE", description="휴학생"),
+    req("3학년 이상 재학생", "grade", "GTE", 3, description="3학년 이상"),
+    req("평점 3.0(4.5 기준)에 미달하는 학생", "cumulativeGpa", "LTE", 3.0, scale=4.5),
+    req("기초생활수급자", "incomeBracket", description="기초생활수급자"),
+    req("외국인 유학생", required=False, description="외국인 유학생"),
+]
+
+
+@pytest.mark.parametrize("requirement", EXCLUSION_TITLE_CASES)
+def test_exclusion_title_rule_passes_the_backend_contract_and_keeps_its_input(requirement):
+    before = requirement.model_copy(deep=True)
+
+    refined = refine(requirement, exclusion_title=TITLE)
+
+    assert requirement == before
+    assert refined.requirement is not None
+    assert refined.requirement.operator == "TEXT"
+    assert validate_requirements([refined.requirement], True, set()).rejected == []
+
+
 # ---- 공고 단위 규칙(refine_group): 조건 여러 개를 함께 본다
 
 
