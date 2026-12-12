@@ -45,6 +45,7 @@ from src.service.modules.document_analysis.contract_validator import (
     NUMERIC_FIELDS,
     OPERATORS,
 )
+from src.service.modules.document_analysis.exclusion_title import ExclusionTitles
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
 from src.service.modules.document_analysis.period import ApplicationPeriod, choose_period
 from src.service.modules.document_analysis.period_label import has_application_label
@@ -241,10 +242,13 @@ class ConditionExtractor:
         system_prompt = self._system_prompt if self._system_prompt is not None else load_prompt()
         units = self._select(analysis_input)
         indexes = {id(source): SourceIndex(source) for source in analysis_input.sources}
+        # 제외 제목 찾기(출처마다 하나). 항목 나누기는 조건이 처음 나올 때 한 번만 한다.
+        titles = {id(source): ExclusionTitles(source) for source in analysis_input.sources}
 
         def run(unit: ExtractionUnit) -> _UnitResult:
             index = indexes.get(id(unit.source)) or SourceIndex(unit.source)
-            return self._run_unit(unit, index, system_prompt, started_at)
+            unit_titles = titles.get(id(unit.source)) or ExclusionTitles(unit.source)
+            return self._run_unit(unit, index, unit_titles, system_prompt, started_at)
 
         results: list[_UnitResult] = []
         if units:
@@ -332,7 +336,12 @@ class ConditionExtractor:
         )
 
     def _run_unit(
-        self, unit: ExtractionUnit, index: SourceIndex, system_prompt: str, started_at: float
+        self,
+        unit: ExtractionUnit,
+        index: SourceIndex,
+        titles: ExclusionTitles,
+        system_prompt: str,
+        started_at: float,
     ) -> _UnitResult:
         label = f"documentId={unit.source.document_id or '-'} part={unit.part}/{unit.total}"
         attempt = 0
@@ -383,7 +392,10 @@ class ConditionExtractor:
                 result.gpa_scale_cleared += converted.gpa_scale_cleared
                 requirement = converted.requirement
                 if self._refine:
-                    refined = refine_requirement(requirement)
+                    # 인용문이 "선발제외대상" 같은 제목 아래의 항목이면 그 제목을 함께 넘긴다.
+                    refined = refine_requirement(
+                        requirement, exclusion_title=titles.find(requirement.source_quote or "")
+                    )
                     result.refined.update(refined.rules)
                     if refined.requirement is None:
                         # 자격 조건이 아닌 문장이다. 놓친 조건이 아니라서 dropped로 세지 않는다.

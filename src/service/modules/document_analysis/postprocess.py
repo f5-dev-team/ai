@@ -43,6 +43,8 @@ class Rule(StrEnum):
     # 표기만
     GRADE_RANGE = "grade_range"
     EXCLUSION_DESCRIPTION = "exclusion_description"
+    # 제외 제목 아래의 항목(설명에 제목을 붙이고, 값 조건이면 TEXT로 낮춘다)
+    EXCLUSION_TITLE = "exclusion_title"
     # 공고 단위(조건 여러 개를 함께 본다)
     CONFLICTING_VALUES = "conflicting_values"
     VALUE_LIST = "value_list"
@@ -154,8 +156,12 @@ _RANGE_MARK = r"\s*[~∼～\-–]\s*"
 _INCOME_RANGE = re.compile(rf"\d+\s*(?:구간|분위)?{_RANGE_MARK}\d+\s*(?:구간|분위)")
 
 
-def refine(requirement: Requirement) -> Refined:
-    """조건 하나를 그대로 두거나, 고치거나, 뺀다. 그 조건의 인용문·설명·값만 본다."""
+def refine(requirement: Requirement, *, exclusion_title: str | None = None) -> Refined:
+    """조건 하나를 그대로 두거나, 고치거나, 뺀다. 그 조건의 인용문·설명·값만 본다.
+
+    exclusion_title은 인용문이 "선발제외대상" 같은 제외 제목 아래의 항목일 때 그 제목이다
+    (exclusion_title.py가 원문에서 찾는다). 이 함수는 원문을 읽지 않는다.
+    """
     quote = requirement.source_quote or ""
     rules: list[Rule] = []
 
@@ -202,7 +208,27 @@ def refine(requirement: Requirement) -> Refined:
         requirement = requirement.model_copy(update={"description": quote})
         rules.append(Rule.EXCLUSION_DESCRIPTION)
 
+    # 6. 제외라는 말이 제목에만 있는 항목: "□ 선발제외대상 1) 휴학생, 초과학기생"
+    #    인용문에 제외 표지가 있으면 3번과 5번이 이미 봤으므로 건드리지 않는다.
+    if exclusion_title and not _EXCLUSION.search(quote):
+        changes: dict[str, object] = {}
+        if requirement.operator != "TEXT":
+            # "평점 3.0에 미달하는 학생"이 값 조건으로 나오면 자동 판정이 거꾸로 된다.
+            changes.update(operator="TEXT", expected_value=None, gpa_scale=None)
+        if not _NEGATIVE.search(requirement.description):
+            # 문장을 지어내지 않고 원문의 제목과 항목을 그대로 잇는다. "지원할 수 없다"로 쓰면
+            # 결격 사유(선발 뒤 자격을 잃는 사유) 같은 제목에서 뜻이 달라진다.
+            changes["description"] = exclusion_description(exclusion_title, quote)
+        if changes:
+            requirement = requirement.model_copy(update=changes)
+            rules.append(Rule.EXCLUSION_TITLE)
+
     return Refined(requirement, tuple(rules))
+
+
+def exclusion_description(title: str, quote: str) -> str:
+    """제외 제목 아래 항목의 설명. priority.py가 이 모양에서 제목을 다시 읽는다."""
+    return f"{title}: {quote}"
 
 
 def refine_group(requirements: list[Requirement]) -> GroupRefined:

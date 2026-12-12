@@ -187,6 +187,25 @@ def test_exclusion_written_only_in_the_description_stays_second():
     assert assign_priority(text("외국인", "외국인 유학생")) == CORE
 
 
+@pytest.mark.parametrize(
+    "description",
+    [
+        "선발제외대상: 외국인",
+        # "결격", "제한"은 제외 표지 정규식에 없다. 제목 모양으로 알아본다.
+        "장학생 결격 사유: 외국인",
+        "지원 제한 대상: 외국인",
+    ],
+)
+def test_item_under_an_exclusion_title_stays_second(description):
+    # 후처리가 제외 제목 아래의 항목에 붙이는 설명("제목: 인용문")
+    assert assign_priority(text("외국인", description)) == REQUIRED
+
+
+@pytest.mark.parametrize("description", ["지원 자격: 외국인", "지원 대상: 외국인 유학생"])
+def test_title_that_is_not_an_exclusion_title_does_not_lower_the_grade(description):
+    assert assign_priority(text("외국인", description)) == CORE
+
+
 # ---------- 3: 우대·가점 ----------
 
 

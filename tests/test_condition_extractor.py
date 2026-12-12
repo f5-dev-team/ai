@@ -1207,6 +1207,112 @@ def test_value_only_fields_are_not_merged_when_the_condition_differs(
     ]
 
 
+# ---------- 제외 제목: 제외라는 말이 목록 제목에만 있는 항목 ----------
+
+EXCLUSION_BODY = (
+    "□ 지원자격 1) 3학년 이상 재학생 2) 외국인 유학생 "
+    "□ 선발제외대상 1) 2026-2학기 현재 휴학생, 초과학기생 2) 재외국민 "
+    "□ 제출서류 1) 신청서"
+)
+LEAVE_QUOTE = "2026-2학기 현재 휴학생, 초과학기생"
+EXCLUSION_CONDITIONS = [
+    cond("3학년 이상 재학생", "grade", "GTE", 3, description="3학년 이상"),
+    cond("외국인 유학생", description="외국인 유학생"),
+    cond(LEAVE_QUOTE, "enrollmentStatus", description=LEAVE_QUOTE),
+    cond("재외국민", description="재외국민"),
+]
+
+
+def test_item_under_an_exclusion_title_is_described_with_that_title(caplog):
+    llm = FakeLlmClient([EXCLUSION_CONDITIONS])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(EXCLUSION_BODY))
+
+    assert [(r.description, r.required, r.priority) for r in output.requirements] == [
+        ("3학년 이상", True, 2),
+        # 지원자격 아래의 대상 집단은 1등급이다.
+        ("외국인 유학생", True, 1),
+        (f"선발제외대상: {LEAVE_QUOTE}", True, 2),
+        # 제외 제목 아래에서는 대상 집단 낱말이 있어도 1등급으로 올리지 않는다.
+        ("선발제외대상: 재외국민", True, 2),
+    ]
+    assert [r.source_quote for r in output.requirements] == [
+        item["sourceQuote"] for item in EXCLUSION_CONDITIONS
+    ]
+    # 설명만 고친 것이다. 빠진 조건이 아니고 계약에도 맞는다.
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, set()).rejected == []
+    # 로그에는 규칙 이름과 개수만 남는다.
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "exclusion_title:2" in logs
+    assert "선발제외대상" not in logs
+    assert "휴학생" not in logs
+
+
+def test_exclusion_title_rule_is_part_of_the_postprocess_switch():
+    output = make_extractor(FakeLlmClient([EXCLUSION_CONDITIONS]), refine=False)(
+        body_input(EXCLUSION_BODY)
+    )
+
+    assert [r.description for r in output.requirements] == [
+        item["description"] for item in EXCLUSION_CONDITIONS
+    ]
+
+
+def test_value_condition_under_an_exclusion_title_in_an_attachment_becomes_text():
+    quote = "전체 평점이 3.0(4.5 기준)에 미달하는 학생"
+    source = hwp_source("3001", f"장학생 결격 사유\n○ {quote}\n○ 휴학한 학생")
+    llm = FakeLlmClient(
+        [[cond(quote, "cumulativeGpa", "LTE", 3.0, scale=4.5, description="평점 3.0 이상")]]
+    )
+
+    output = make_extractor(llm)(make_input(source))
+
+    [requirement] = output.requirements
+    assert (requirement.operator, requirement.expected_value, requirement.gpa_scale) == (
+        "TEXT",
+        None,
+        None,
+    )
+    assert requirement.description == f"장학생 결격 사유: {quote}"
+    assert output.requirements_complete is True
+    assert validate_requirements(output.requirements, True, {"3001"}).rejected == []
+
+
+def test_item_that_also_appears_under_a_qualification_title_is_left_alone():
+    body = "□ 지원자격 - 차상위계층 □ 지원불가 - 차상위계층"
+    llm = FakeLlmClient([[cond("차상위계층", "incomeBracket", description="차상위계층")]])
+
+    output = make_extractor(llm)(body_input(body))
+
+    assert [r.description for r in output.requirements] == ["차상위계층"]
+
+
+def test_each_source_is_checked_against_its_own_titles():
+    # 같은 인용문이 본문에서는 지원자격 아래, 첨부에서는 제외 제목 아래에 있다.
+    # (field까지 같으면 중복 제거가 본문 것 하나만 남긴다. 여기서는 field를 다르게 둔다.)
+    llm = FakeLlmClient(
+        by_marker={
+            "□ 지원자격": [[cond("졸업예정자", description="졸업예정자")]],
+            "2. 제외대상": [
+                [cond("졸업예정자", "enrollmentStatus", description="졸업예정자")]
+            ],
+        }
+    )
+    sources = [
+        body_source("□ 지원자격 - 졸업예정자"),
+        pdf_source("3001", ["2. 제외대상\n가. 졸업예정자"]),
+    ]
+
+    output = make_extractor(llm)(make_input(*sources))
+
+    assert [(r.description, r.source_location) for r in output.requirements] == [
+        ("졸업예정자", None),
+        ("제외대상: 졸업예정자", SourceLocation(document_id="3001", page=1, section=None)),
+    ]
+
+
 RULE_EXAMPLES = [
     cond("3학년 이상", "grade", "GTE", 3),
     cond("재학생", "enrollmentStatus", "EQ", "ENROLLED"),

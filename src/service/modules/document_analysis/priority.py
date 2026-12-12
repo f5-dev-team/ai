@@ -17,6 +17,8 @@ Backend(dc8753f, AnalysisService.findEvidence)는 TEXT 조건의 priority만 정
 
 import re
 
+from src.service.modules.document_analysis.exclusion_title import exclusion_title_text
+
 # 우대 표지와 제외 표지는 후처리와 같은 정규식을 쓴다. 따로 두면 한쪽만 고쳐져 어긋난다.
 from src.service.modules.document_analysis.postprocess import _EXCLUSION, _PREFERENCE
 from src.service.modules.document_analysis.schemas import Requirement
@@ -113,4 +115,6 @@ def _is_exclusion(requirement: Requirement, quote: str) -> bool:
     return (
         _EXCLUSION.search(quote) is not None
         or _EXCLUSION.search(requirement.description) is not None
+        # 후처리가 붙인 "지원 결격 사유: …" 모양의 설명. "결격", "제한"은 위 표지에 없다.
+        or exclusion_title_text(requirement.description.partition(":")[0]) is not None
     )
