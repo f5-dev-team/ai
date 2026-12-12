@@ -67,10 +67,6 @@ class GroupRefined:
     applied: tuple[Rule | None, ...]
 
 
-# 필수 값 조건의 값이 서로 다르기만 해도 낮추는 field(함께 만족하는 값이 있어도 낮춘다).
-# 학년 기준이 조건마다 다르면 대상 집단(일반대·전문대, 학제)에 따라 기준이 갈린 문장이 조건
-# 여러 개로 나뉜 것이다. AND로 묶이면 좁은 쪽이 다른 집단의 대상자를 떨어뜨린다.
-_DIFFERENT_VALUE_FIELDS = frozenset({"grade"})
 # 한 출처에서 값이 이만큼 나열되면 목록(국가·학교·학과 표)으로 보고 조건 하나로 합친다.
 VALUE_LIST_MIN = 5
 # 목록으로 합치는 field. 학생이 값을 하나만 갖고, 긴 목록이 표로 나오는 것들이다.
@@ -251,7 +247,10 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
     함께 보고 아래에 해당하면 그 field의 필수 값 조건을 모두 낮춘다. required와 인용문은 그대로다.
     - 함께 만족하는 값이 없다(`grade IN [1, 2]`와 `grade GTE 3`, 값이 다른 `EQ` 둘): 모든 학생이
       부적격이 된다. 모든 field에서 본다.
-    - 값이 서로 다르다(`grade GTE 3`과 `grade GTE 1`): 대상 집단에 따라 갈린 기준이다. 학년만 본다.
+    - 값이 서로 다르다(`grade GTE 3`과 `grade GTE 1`, 학번별로 다른 학점 기준): 대상 집단이나
+      구간에 따라 갈린 기준일 수 있다. AND로 묶이면 좁은 쪽이 다른 집단의 대상자를 떨어뜨린다.
+      모든 field에서 본다. 표기만 다른 같은 기준(4.5 만점 3.5와 4.3 만점 3.3)도 값 모양으로는
+      가를 수 없어 함께 낮아진다. 하한 하나와 상한 하나(범위 하나)는 낮추지 않는다.
 
     낮추는 조건 가운데 같은 출처의 EQ 값이 VALUE_LIST_MIN종 이상이면(대상 국가 목록이
     `residenceAddress EQ` 141개로 뽑힌 경우) 목록으로 보고 TEXT 조건 하나로 합친다.
@@ -265,7 +264,7 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
         if requirement.required and requirement.operator != "TEXT":
             by_field.setdefault(requirement.field, []).append(position)
     for field, members in by_field.items():
-        rule = _group_rule(field, [requirements[position] for position in members])
+        rule = _group_rule([requirements[position] for position in members])
         if rule is None:
             continue
         for position in members:
@@ -302,16 +301,19 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
     return GroupRefined(kept, tuple(applied))
 
 
-def _group_rule(field: str, group: list[Requirement]) -> Rule | None:
+def _group_rule(group: list[Requirement]) -> Rule | None:
     """같은 field의 필수 값 조건들에 걸리는 공고 단위 규칙. 걸리지 않으면 None."""
+    keys = {_value_key(item) for item in group}
     # 값이 모두 같으면 같은 조건이 여러 번 뽑힌 것이다. 중복 제거(extractor)에 맡긴다.
-    if len({_value_key(item) for item in group}) < 2:
+    if len(keys) < 2:
         return None
     if not _can_all_pass(group):
         return Rule.CONFLICTING_VALUES
-    if field in _DIFFERENT_VALUE_FIELDS:
-        return Rule.DIFFERENT_VALUES
-    return None
+    # 하한 하나와 상한 하나는 범위 하나를 둘로 적은 것이다("평점 2.0 이상", "3.0 이하").
+    # 겹치는 구간이 있는 것은 위에서 확인했다.
+    if sorted(key[0] for key in keys) == ["GTE", "LTE"]:
+        return None
+    return Rule.DIFFERENT_VALUES
 
 
 def _can_all_pass(group: list[Requirement]) -> bool:
