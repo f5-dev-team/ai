@@ -22,6 +22,15 @@ from src.service.modules.document_analysis.jobs import AnalysisJobs
 from src.service.modules.document_analysis.llm import build_llm_client
 
 
+def configure_logging() -> None:
+    """앱 로거가 INFO 이상을 출력하게 한다. 이미 설정돼 있으면 아무것도 바꾸지 않는다.
+
+    uvicorn은 앱 로거를 설정하지 않는다. 서버가 뜰 때 남기는 로그(색인 준비 등)가 버려지지 않도록
+    앱을 조립하기 전에 부른다.
+    """
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+
 def create_app(
     analyze: AnalyzeFn = analyze_placeholder,
     clock: Callable[[], float] = time.monotonic,
@@ -34,8 +43,7 @@ def create_app(
     404로 끝나고, Backend는 그 조건을 의견 없이 확인 필요로 둔다.
     on_shutdown의 함수들은 서버가 내려갈 때 부른다(색인 적재 스레드 정리).
     """
-    # uvicorn은 앱 로거를 설정하지 않으므로, 설정이 없을 때만 INFO 이상을 출력하게 한다.
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -66,6 +74,8 @@ def create_app(
 
 def build_default_app() -> FastAPI:
     """서버용 앱. 본문과 S3 첨부를 읽는 분석기를 쓰고, 색인이 있으면 읽은 출처를 색인에 넣는다."""
+    # 색인을 열 때 남기는 로그가 보이도록 로그 설정을 먼저 한다.
+    configure_logging()
     index = build_default_index()
     if index is None:
         return create_app(analyze=build_default_analyzer())
