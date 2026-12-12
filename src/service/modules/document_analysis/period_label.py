@@ -80,6 +80,14 @@ def has_application_label(source: SourceDocument, quote: str) -> bool:
     )
 
 
+def split_into_items(text: str) -> list[tuple[int, int, str]]:
+    """글을 항목으로 나눈 위치(시작, 끝, 표지의 종류). 항목은 글 전체를 빈틈없이 덮는다.
+
+    색인용 chunk 나누기(condition_analysis/chunker.py)가 같은 항목 경계를 쓴다.
+    """
+    return [(item.start, item.end, item.kind) for item in _items(text)]
+
+
 def _line_text(source: SourceDocument) -> str:
     """줄바꿈은 남기고 줄 안의 공백만 정리한 글. 빈 줄은 빼고 페이지는 줄바꿈으로 잇는다."""
     lines = (
