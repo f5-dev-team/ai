@@ -14,3 +14,9 @@ S3_BUCKET_NAME = os.getenv("S3_BUCKET_NAME")
 LLM_PROVIDER = os.getenv("LLM_PROVIDER")
 LLM_MODEL = os.getenv("LLM_MODEL") or "gpt-5.4-mini"
 LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT") or "none"
+
+# 공고 원문 색인(Chroma)을 저장할 폴더. 비어 있으면 색인을 만들지 않고,
+# condition-analyses는 모든 요청에 404를 준다. 서버에서는 레포 폴더 밖의 경로를 쓴다.
+CHROMA_DIR = os.getenv("CHROMA_DIR")
+# 색인과 검색에 쓰는 임베딩 모델. 바꾸면 기존 색인은 검색되지 않으므로 재분석으로 다시 만든다.
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL") or "text-embedding-3-small"

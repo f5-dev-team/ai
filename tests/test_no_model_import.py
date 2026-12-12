@@ -1,5 +1,5 @@
 """서버 기동과 요청 처리 중에 분류 모델(torch, transformers)을 import하지 않는지 확인한다.
-mock 제공자일 때는 openai SDK도 import하지 않는다.
+mock 제공자일 때는 openai SDK와 색인(chromadb)도 import하지 않는다.
 
 pytest 프로세스에는 다른 테스트가 import한 모듈이 섞일 수 있어서, 새 Python 프로세스에서 확인한다.
 """
@@ -79,6 +79,7 @@ SCRIPT = textwrap.dedent(
             "transformers",
             "src.service.modules.classification.classifier",
             "openai",
+            "chromadb",
         )
         if name in sys.modules
     ]
