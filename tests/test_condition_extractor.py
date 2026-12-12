@@ -671,6 +671,120 @@ def test_broken_decimal_rule_applies_to_gpa_fields_only():
     assert (output.requirements[0].operator, output.requirements[0].expected_value) == ("GTE", 5)
 
 
+AGE_TEXT = "2003년 1월 1일 이후 출생자로서 고등학교 졸업 후 5년이 지나지 않은 자"
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param(cond(AGE_TEXT, "age", "GTE", None), id="GTE 값 없음"),
+        pytest.param(cond(AGE_TEXT, "age", "LTE", None), id="LTE 값 없음"),
+        pytest.param(cond(AGE_TEXT, "grade", "EQ", None), id="EQ 값 없음"),
+        pytest.param(cond(AGE_TEXT, "enrollmentStatus", "EQ", None), id="문자열 field 값 없음"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", None), id="IN 값 없음"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", []), id="IN 빈 배열"),
+        pytest.param(cond(AGE_TEXT, "age", "GTE", 0), id="나이 0"),
+        pytest.param(cond(AGE_TEXT, "age", "LTE", -1), id="나이 음수"),
+        pytest.param(cond(AGE_TEXT, "grade", "EQ", 0), id="학년 0"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", [0, 1]), id="학년 배열에 0"),
+        pytest.param(cond(AGE_TEXT, "cumulativeGpa", "GTE", 0.0, scale=4.5), id="학점 0.0"),
+        pytest.param(cond(AGE_TEXT, "previousSemesterGpa", "GTE", 0), id="직전 학기 학점 0"),
+        pytest.param(cond(AGE_TEXT, "volunteerHours", "GTE", 0), id="봉사 시간 0"),
+        pytest.param(cond(AGE_TEXT, "incomeBracket", "LTE", -1), id="소득 구간 음수"),
+    ],
+)
+def test_value_operator_without_a_usable_value_is_downgraded_to_text(item):
+    # 값으로 옮기지 못한 조건이다. 빼지 않고 문장을 남겨 확인 필요 조건으로 낸다.
+    # 후처리는 끈다. 인용문에 "봉사"가 없는 volunteerHours를 other로 바꾸는 규칙이 따로 있다.
+    llm = FakeLlmClient([[item, GRADE]])
+
+    output = make_extractor(llm, refine=False)(body_input(f"지원 자격: {AGE_TEXT}. 3학년 이상"))
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    downgraded = output.requirements[0]
+    assert (downgraded.field, downgraded.operator) == (item["field"], "TEXT")
+    assert (downgraded.expected_value, downgraded.gpa_scale) == (None, None)
+    assert (downgraded.source_quote, downgraded.required) == (AGE_TEXT, True)
+    assert output.requirements_complete is True  # 낮춘 것은 빠진 조건이 아니다
+    assert checked.rejected == []
+    assert checked.requirements_complete is True
+    assert [r.field for r in checked.requirements] == [item["field"], "grade"]
+
+
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        pytest.param(cond(AGE_TEXT, "incomeBracket", "EQ", 0), ("EQ", 0), id="소득 0구간"),
+        pytest.param(cond(AGE_TEXT, "age", "LTE", 29), ("LTE", 29), id="나이 29"),
+        pytest.param(cond(AGE_TEXT, "grade", "IN", [2, 3]), ("IN", [2, 3]), id="학년 배열"),
+        pytest.param(
+            cond(AGE_TEXT, "previousSemesterGpa", "GTE", 0.5), ("GTE", 0.5), id="학점 0.5"
+        ),
+        pytest.param(
+            cond(AGE_TEXT, "enrollmentStatus", "EQ", "ENROLLED"), ("EQ", "ENROLLED"), id="문자열 값"
+        ),
+    ],
+)
+def test_value_operator_with_a_usable_value_is_kept(item, expected):
+    llm = FakeLlmClient([[item]])
+
+    output = make_extractor(llm, refine=False)(body_input(f"지원 자격: {AGE_TEXT}"))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value) == expected
+
+
+GUARDIAN_TEXT = "만 14세 미만 아동의 경우에는 법정대리인의 서명이 필요합니다"
+
+
+@pytest.mark.parametrize("limit", [13, 14, 18, 18.0])
+def test_maximum_age_of_eighteen_or_less_is_downgraded_to_text(limit):
+    # 서류 안내 문장의 나이가 최대 나이 조건으로 나오면 대학생이 모두 탈락한다.
+    llm = FakeLlmClient([[cond(GUARDIAN_TEXT, "age", "LTE", limit), GRADE]])
+
+    output = make_extractor(llm, refine=False)(body_input(f"{GUARDIAN_TEXT}. 3학년 이상"))
+    checked = validate_requirements(output.requirements, output.requirements_complete, set())
+
+    downgraded = output.requirements[0]
+    assert (downgraded.field, downgraded.operator) == ("age", "TEXT")
+    assert downgraded.expected_value is None
+    assert (downgraded.source_quote, downgraded.required) == (GUARDIAN_TEXT, True)
+    assert output.requirements_complete is True
+    assert checked.rejected == []
+    assert [r.field for r in checked.requirements] == ["age", "grade"]
+
+
+@pytest.mark.parametrize(
+    ("field", "operator", "value"),
+    [
+        pytest.param("age", "LTE", 19, id="최대 나이 19"),
+        pytest.param("age", "LTE", 39, id="최대 나이 39"),
+        pytest.param("age", "GTE", 18, id="최소 나이 18"),
+        pytest.param("age", "EQ", 18, id="나이 EQ 18"),
+        pytest.param("volunteerHours", "LTE", 18, id="다른 field의 LTE 18"),
+        pytest.param("grade", "LTE", 2, id="학년 LTE 2"),
+    ],
+)
+def test_only_a_maximum_age_of_eighteen_or_less_is_downgraded(field, operator, value):
+    llm = FakeLlmClient([[cond(GUARDIAN_TEXT, field, operator, value)]])
+
+    output = make_extractor(llm, refine=False)(body_input(GUARDIAN_TEXT))
+
+    (requirement,) = output.requirements
+    assert (requirement.operator, requirement.expected_value) == (operator, value)
+
+
+def test_value_downgrade_is_counted_in_the_log(caplog):
+    llm = FakeLlmClient([[cond(AGE_TEXT, "age", "GTE", 0), GRADE]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        make_extractor(llm)(body_input(f"지원 자격: {AGE_TEXT}. 3학년 이상"))
+
+    done = next(r.getMessage() for r in caplog.records if "조건 추출 완료" in r.getMessage())
+    assert " downgraded=1 " in done
+    assert " dropped=0 " in done
+
+
 @pytest.mark.parametrize(
     "item",
     [
