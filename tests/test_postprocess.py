@@ -70,6 +70,31 @@ DROPPED = [
     pytest.param(
         req("남녀 모두", "gender", "IN", ["MALE", "FEMALE"]), Rule.GENDER_ALL, id="두 성별 IN"
     ),
+    # 12/13 운영: 지원서 양식의 칸과 연도 괄호가 필수 TEXT 조건으로 저장됐다(31번).
+    pytest.param(req("(2027년 기준)", "grade"), Rule.PERIOD_ONLY, id="연도 기준 괄호"),
+    pytest.param(
+        req("(2026년 2학기)", "previousSemesterGpa"), Rule.PERIOD_ONLY, id="연도 학기 괄호"
+    ),
+    pytest.param(
+        req("2026년 2학기 기준", "incomeBracket"), Rule.PERIOD_ONLY, id="괄호 없는 연도 학기"
+    ),
+    pytest.param(req("2026학년도 1학기"), Rule.PERIOD_ONLY, id="학년도 학기"),
+    pytest.param(req("성 별", "gender"), Rule.FORM_LABEL, id="글자 사이를 벌린 칸 이름"),
+    pytest.param(req("학 년", "grade"), Rule.FORM_LABEL, id="학 년"),
+    pytest.param(req("성 적", "previousSemesterGpa"), Rule.FORM_LABEL, id="성 적"),
+    pytest.param(
+        req("소득 분위 (2026년 2학기)", "incomeBracket"),
+        Rule.FORM_LABEL,
+        id="칸 이름과 연도 학기 괄호",
+    ),
+    pytest.param(req("학 년 (2027년 기준)", "grade"), Rule.FORM_LABEL, id="칸 이름과 연도 기준"),
+    # 12/13 운영·저장 결과: 아무도 걸러내지 않는 학과·학년 조건(30·42·76번)
+    pytest.param(req("(전공 무관)", "department"), Rule.NO_RESTRICTION, id="괄호 전공 무관"),
+    pytest.param(req("전공 불문", "department"), Rule.NO_RESTRICTION, id="전공 불문"),
+    pytest.param(req("전공 제한 없음", "department"), Rule.NO_RESTRICTION, id="전공 제한 없음"),
+    pytest.param(req("학과 무관", "department"), Rule.NO_RESTRICTION, id="학과 무관"),
+    pytest.param(req("학년 무관", "grade"), Rule.NO_RESTRICTION, id="학년 무관"),
+    pytest.param(req("전 학년", "grade"), Rule.NO_RESTRICTION, id="전 학년"),
 ]
 
 # 아무 규칙도 걸리지 않고 그대로 남는 조건
@@ -157,6 +182,27 @@ UNCHANGED = [
     pytest.param(req("기초생활수급자", "incomeBracket"), id="수급 한 낱말"),
     pytest.param(req("차상위", "other"), id="other로 뽑힌 차상위"),
     pytest.param(req("기초생활수급자 및 차상위계층"), id="모델이 나열 전체를 인용"),
+    # 조각 규칙(no_restriction, period_only, form_label)은 인용문 전체가 그 모양일 때만 뺀다.
+    pytest.param(
+        req("대한민국 국적의대학 재학생·휴학생·졸업예정자 및 졸업생 (전공 무관)", "department"),
+        id="전공 무관이 든 학과 구절 전체",
+    ),
+    pytest.param(
+        req(
+            "대한민국 국적의 대학 재학생·휴학생·졸업예정자 및 졸업생(전공 무관)", "enrollmentStatus"
+        ),
+        id="내용이 있는 학적 인용문",
+    ),
+    pytest.param(req("4년제 대학교 학부 2, 3학년(전공 제한 없음)", "department"), id="학부 단서"),
+    pytest.param(req("전공 무관", "enrollmentStatus"), id="학과·학년이 아닌 field의 무관"),
+    pytest.param(req("전 학년", "grade", "IN", [1, 2, 3, 4]), id="값 조건 전 학년"),
+    pytest.param(req("3학년", "grade", "EQ", 3), id="학년 값 조건"),
+    pytest.param(req("3학년", "grade"), id="학년 TEXT는 연도가 아님"),
+    pytest.param(req("4학기"), id="학기 수는 1·2학기만 연도 조각"),
+    pytest.param(req("2027년 기준 2~3학년", "grade"), id="연도 기준 뒤에 학년"),
+    pytest.param(req("2026학년도 2학기 성적기준"), id="연도 뒤에 성적기준"),
+    pytest.param(req("성적 3.0 이상", "previousSemesterGpa"), id="칸 이름 뒤에 기준 점수"),
+    pytest.param(req("학과 3학년 재학생", "department"), id="칸 이름으로 시작하는 구절"),
 ]
 
 # 자동 판정되는 값 조건이 TEXT로 낮아진다. required는 그대로다.
@@ -312,6 +358,35 @@ def test_non_qualification_sentence_is_dropped(requirement, rule):
 @pytest.mark.parametrize("requirement", UNCHANGED)
 def test_real_qualification_is_left_unchanged(requirement):
     assert run(requirement) == Refined(requirement, ())
+
+
+_FRAGMENT_RULES = {Rule.NO_RESTRICTION, Rule.PERIOD_ONLY, Rule.FORM_LABEL}
+
+
+def test_no_restriction_with_its_own_exception_is_not_dropped():
+    # 단서가 붙은 "전공 무관"은 실제로 학과를 가른다. 다른 규칙(제외 설명)은 걸려도 남는다.
+    requirement = req("전공 무관(단, 의예과 제외)", "department")
+
+    refined = run(requirement)
+
+    assert refined.requirement is not None
+    assert _FRAGMENT_RULES.isdisjoint(refined.rules)
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        pytest.param(req("(2026년 2학기)", "incomeBracket", "LTE", 8), id="연도 괄호 값 조건"),
+        pytest.param(req("성 별", "gender", "EQ", "FEMALE"), id="칸 이름 값 조건"),
+        pytest.param(req("전공 무관", "department", "EQ", "간호학과"), id="무관 인용 값 조건"),
+    ],
+)
+def test_fragment_rules_never_drop_a_value_condition(requirement):
+    # 값이 있으면 Backend가 그 값으로 판정한다. 조각 규칙은 TEXT 조건만 본다.
+    refined = run(requirement)
+
+    assert refined.requirement is not None
+    assert _FRAGMENT_RULES.isdisjoint(refined.rules)
 
 
 @pytest.mark.parametrize(("requirement", "rule", "field"), DOWNGRADED)
