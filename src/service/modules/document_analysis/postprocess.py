@@ -3,7 +3,8 @@
 하는 일은 세 종류다.
 - 낮춤: 자동 판정되는 값 조건을 TEXT로 바꾼다. Backend에서는 확인 필요가 된다. 틀려도 확인 필요라
   넓게 잡는다.
-- 뺌: 자격 조건이 아닌 문장(제출 서류, 절차, 근로 시간 운영)을 뺀다. 진짜 자격을 빼면 그 조건이
+- 뺌: 자격 조건이 아닌 문장(제출 서류, 절차, 근로 시간 운영)과 아무도 걸러내지 않는 조각(양식 칸
+  이름, 연도·학기만 있는 괄호, "전공 무관")을 뺀다. 진짜 자격을 빼면 그 조건이
   판정에서 사라지므로 좁게 잡는다.
 - 필수 → 우대: required를 false로 바꾼다. 같은 이유로 좁게 잡는다.
 
@@ -44,6 +45,12 @@ class Rule(StrEnum):
     PROCEDURE = "procedure"
     GENDER_ALL = "gender_all"
     WORK_HOURS = "work_hours"
+    # 인용문 전체가 "전공 무관"·"전 학년"뿐이다(학과·학년 TEXT)
+    NO_RESTRICTION = "no_restriction"
+    # 인용문 전체가 연도·학기·기준뿐이다: "(2026년 2학기)", "2027년 기준"
+    PERIOD_ONLY = "period_only"
+    # 인용문 전체가 신청서 양식의 칸 이름뿐이다: "성 별", "소득 분위 (2026년 2학기)"
+    FORM_LABEL = "form_label"
     # 낮춤(값 조건 → TEXT)
     PROCEDURE_MIXED = "procedure_mixed"
     EXCLUSION = "exclusion"
@@ -162,6 +169,48 @@ _GENDER_ALL_QUOTE = re.compile(
     r"|성별\s*(?:무관|불문|제한\s*없)"
 )
 
+# 인용문 전체가 아래 모양뿐인 TEXT 조건은 아무도 걸러내지 않는 조각이라 뺀다. 프롬프트의
+# "뽑지 않는 것"(표 머리글과 양식 칸 이름, "학년 무관")을 모델이 어긴 경우다. 인용문 안에 다른
+# 글이 있으면 걸리지 않는다("전공 무관(단, 의예과 제외)", "2027년 기준 2~3학년").
+# 진짜 자격을 빼면 판정에서 사라지므로 전체 일치로만 본다.
+_WRAP_OPEN = r"[\s(（\[【〔「*※·ㆍ\-]*"
+_WRAP_CLOSE = r"[\s)）\]】〕」.。,，:：]*"
+# 연도·학기·기준. "3학년"이 걸리지 않도록 연도는 네 자리, 학기는 1·2만 본다.
+_PERIOD_CORE = r"(?:(?:\d{4}\s*(?:년|학년)\s*도?\s*(?:[12]\s*학기)?|[12]\s*학기)\s*(?:기준|현재)?)"
+_PERIOD_ONLY_QUOTE = re.compile(rf"{_WRAP_OPEN}{_PERIOD_CORE}{_WRAP_CLOSE}")
+_NO_RESTRICTION_QUOTE = re.compile(
+    rf"{_WRAP_OPEN}(?:(?:전공|학과|학부|계열|학년)\s*(?:은|는|에)?\s*"
+    rf"(?:무관|불문|제한\s*없(?:음|이)?)|전\s*학년(?:\s*대상)?){_WRAP_CLOSE}"
+)
+_NO_RESTRICTION_FIELDS = frozenset({"department", "grade"})
+
+
+def _spaced(word: str) -> str:
+    """양식 칸 이름은 글자 사이를 벌려 쓰기도 한다: "성 별", "학 년"."""
+    return r"\s*".join(word)
+
+
+_FORM_LABELS = (
+    "성명",
+    "성별",
+    "생년월일",
+    "학교명",
+    "학과",
+    "전공",
+    "학년",
+    "학번",
+    "성적",
+    "평점",
+    "소득분위",
+    "소득구간",
+    "주소",
+    "연락처",
+)
+_FORM_LABEL_QUOTE = re.compile(
+    rf"{_WRAP_OPEN}(?:{'|'.join(_spaced(label) for label in _FORM_LABELS)})"
+    rf"(?:\s*[(（]?\s*{_PERIOD_CORE}\s*[)）]?)?{_WRAP_CLOSE}"
+)
+
 _EXCLUSION = re.compile(r"제외|불가|수\s*없|선발하지\s*않|지원하지\s*못|대상이?\s*아님")
 _NEGATIVE = re.compile(r"제외|불가|없|않|아닌|아님|못")
 # 제외 표지가 어느 절에 붙었는지 가르는 경계: 괄호, 쉼표, "단", "다만"
@@ -223,6 +272,9 @@ def refine(
     # 1. 뺌
     if _is_gender_for_everyone(requirement, quote):
         return Refined(None, (Rule.GENDER_ALL,))
+    fragment = _fragment_rule(requirement, quote)
+    if fragment is not None:
+        return Refined(None, (fragment,))
     if "봉사" not in quote and _WORK_HOURS.search(quote) and not _is_work_qualification(quote):
         return Refined(None, (Rule.WORK_HOURS,))
     if _is_procedure_only(quote):
@@ -484,6 +536,22 @@ def _is_gender_for_everyone(requirement: Requirement, quote: str) -> bool:
     if requirement.operator == "IN" and {"MALE", "FEMALE"} <= set(_values(requirement)):
         return True
     return _GENDER_ALL_QUOTE.search(quote) is not None
+
+
+def _fragment_rule(requirement: Requirement, quote: str) -> Rule | None:
+    """TEXT 조건의 인용문 전체가 아무도 걸러내지 않는 조각이면 그 규칙을 돌려준다.
+
+    값 조건은 보지 않는다. 값이 있으면 Backend가 그 값으로 판정하므로 조각이라도 뜻이 있다.
+    """
+    if requirement.operator != "TEXT":
+        return None
+    if requirement.field in _NO_RESTRICTION_FIELDS and _NO_RESTRICTION_QUOTE.fullmatch(quote):
+        return Rule.NO_RESTRICTION
+    if _PERIOD_ONLY_QUOTE.fullmatch(quote):
+        return Rule.PERIOD_ONLY
+    if _FORM_LABEL_QUOTE.fullmatch(quote):
+        return Rule.FORM_LABEL
+    return None
 
 
 def _is_procedure_only(quote: str) -> bool:

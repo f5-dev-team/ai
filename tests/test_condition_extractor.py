@@ -1674,6 +1674,36 @@ def test_postprocess_counts_are_logged_without_notice_text(caplog):
         assert text not in logs
 
 
+FORM_BODY = (
+    BODY + " 지원서 양식: 성 명 / 성 별 / 학 년 (2027년 기준) / 소득 분위 (2026년 2학기)."
+    " 전공 무관."
+)
+
+
+def test_form_fragments_are_dropped_as_noise_and_keep_requirements_complete(caplog):
+    # 12/13 운영 31·30번: 양식 칸, 연도 괄호, "전공 무관"이 필수 TEXT 조건으로 저장됐다.
+    # 자격 조건이 아니므로 빼고, 놓친 조건이 아니므로 requirementsComplete를 낮추지 않는다.
+    fragments = [
+        cond("성 별", "gender", "TEXT", description="성별"),
+        cond("(2027년 기준)", "grade", "TEXT", description="2027년 기준 학년"),
+        cond("소득 분위 (2026년 2학기)", "incomeBracket", "TEXT", description="소득 분위"),
+        cond("전공 무관", "department", "TEXT", description="전공은 무관하다"),
+    ]
+    llm = FakeLlmClient([[GRADE, *fragments]])
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        output = make_extractor(llm)(body_input(FORM_BODY))
+
+    assert [(r.field, r.operator, r.expected_value) for r in output.requirements] == [
+        ("grade", "GTE", 3)
+    ]
+    assert output.requirements_complete is True
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "extracted=5 kept=1 dropped=0" in logs
+    assert "noiseDropped=4 refined=form_label:2,no_restriction:1,period_only:1" in logs
+    assert "complete=True" in logs
+
+
 COUNTRY_BODY = "지원 자격: 3학년 이상. 지원 대상 국가: 가나, 네팔, 라오스, 몽골, 베트남, 케냐"
 COUNTRY_CONDITIONS = [
     cond(name, "residenceAddress", "EQ", name)
