@@ -324,8 +324,10 @@ def test_required_korean_next_to_an_optional_foreigner_is_not_a_conflict():
     ]
 
 
-def test_a_malformed_nationality_condition_does_not_pull_a_good_one_down():
-    # LLM이 한쪽을 IN으로 냈다. 그 조건만 other + TEXT가 되고, 맞는 EQ는 값 조건으로 남는다.
+def test_korean_next_to_a_foreigner_written_as_in_are_both_lowered():
+    # LLM이 한쪽을 IN으로 냈다. 두 집단이 모두 대상이므로 KOREAN만 남기면 외국인 유학생이 부적격이
+    # 된다(PR #26 리뷰). IN은 EQ로 펴져 공고 단위 규칙이 둘 다 낮추고, "내국인 학생" 뒤의 "및 외국인
+    # 유학생"도 KOREAN을 낮춘다.
     llm = FakeLlmClient(
         [[nat("내국인 학생"), nat("외국인 유학생", "IN", ["FOREIGNER"])]],
     )
@@ -333,7 +335,7 @@ def test_a_malformed_nationality_condition_does_not_pull_a_good_one_down():
     output = extract(llm, body_source(BOTH_BODY))
 
     assert shape(output) == [
-        (FIELD, "EQ", "KOREAN", True, "내국인 학생"),
+        ("other", "TEXT", None, True, "내국인 학생"),
         ("other", "TEXT", None, True, "외국인 유학생"),
     ]
 
@@ -685,3 +687,185 @@ def test_refine_without_the_source_treats_a_bare_foreigner_as_not_a_student():
 
     assert refine(bare).requirement.field == "other"
     assert refine(student).requirement == student
+
+
+# ---------- 8. 인용문 바로 뒤의 제외 표지와 다른 집단 (PR #26 리뷰) ----------
+# 모델이 인용문을 짧게 자르면 판정에 필요한 말이 인용문 밖으로 빠진다.
+# 원문에서 인용문 바로 뒤를 본다.
+
+EXCLUDED_AFTER = "신청 대상: 외국인 유학생 제외"
+
+
+@pytest.mark.parametrize(
+    ("text", "condition"),
+    [
+        pytest.param(EXCLUDED_AFTER, nat("외국인", expected="FOREIGNER"), id="1a 외국인만 인용"),
+        pytest.param(
+            EXCLUDED_AFTER, nat("외국인 유학생", expected="FOREIGNER"), id="1b 유학생까지 인용"
+        ),
+        pytest.param("지원 자격: 대한민국 국적자 제외", nat("대한민국 국적자"), id="1c KOREAN"),
+        pytest.param(
+            "지원 자격: 외국인 유학생은 지원 불가",
+            nat("외국인 유학생", expected="FOREIGNER"),
+            id="불가",
+        ),
+        pytest.param(
+            # 첫 마디 안의 제외는 국적 것인지 가리지 않는다. 낮추면 확인 필요가 된다.
+            "지원 자격: 대한민국 국적자로서 휴학생 제외",
+            nat("대한민국 국적자로서"),
+            id="같은 마디의 다른 제외",
+        ),
+    ],
+)
+@pytest.mark.parametrize("attached", [False, True], ids=["본문", "첨부"])
+def test_nationality_followed_by_an_exclusion_moves_to_other(text, condition, attached):
+    source = pdf_source("3001", [text]) if attached else body_source(text)
+
+    output = extract(FakeLlmClient([[condition]]), source)
+
+    assert [item[:4] for item in shape(output)] == [("other", "TEXT", None, True)]
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "value"),
+    [
+        pytest.param(
+            "지원 자격: 외국인 유학생(교환학생 제외)",
+            "외국인 유학생",
+            "FOREIGNER",
+            id="1d 괄호 단서",
+        ),
+        pytest.param(
+            "지원 자격: 대한민국 국적의 대학교 재학생 ※ 신·편입생 제외",
+            "대한민국 국적의 대학교 재학생",
+            "KOREAN",
+            id="※ 단서",
+        ),
+        pytest.param(
+            "지원 자격: 대한민국 국적자, 휴학생 제외", "대한민국 국적자", "KOREAN", id="쉼표 뒤"
+        ),
+        pytest.param(
+            "지원 자격: 외국인 유학생. 휴학생 제외", "외국인 유학생", "FOREIGNER", id="다음 문장"
+        ),
+    ],
+)
+def test_nationality_with_an_exclusion_only_after_the_first_clause_stays(text, quote, value):
+    # 붙은 단서와 다음 마디의 제외는 다른 조건(학적 등)을 좁힐 뿐이다.
+    output = extract(FakeLlmClient([[nat(quote, expected=value)]]), body_source(text))
+
+    assert shape(output) == [(FIELD, "EQ", value, True, quote)]
+
+
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        pytest.param(
+            [nat("내국인 학생"), nat("외국인 유학생", "IN", ["FOREIGNER"])], id="2a IN 값 하나"
+        ),
+        pytest.param(
+            [
+                nat("내국인 학생"),
+                nat("내국인 학생 및 외국인 유학생", "IN", ["KOREAN", "FOREIGNER"]),
+            ],
+            id="2b IN 두 값",
+        ),
+        pytest.param([nat("내국인 학생")], id="2d 한쪽만 냄"),
+        pytest.param(
+            [nat("내국인 학생"), nat("외국인 유학생", expected="FOREIGNER")], id="2e EQ 둘"
+        ),
+        pytest.param(
+            [nat("외국인 유학생", expected="FOREIGNER"), nat("내국인 학생")], id="2e 순서 반대"
+        ),
+    ],
+)
+def test_both_groups_admitted_leave_no_nationality_value_condition(conditions):
+    output = extract(FakeLlmClient([conditions]), body_source(BOTH_BODY))
+
+    assert [item for item in shape(output) if item[0] == FIELD] == []
+    assert output.requirements_complete is True
+
+
+@pytest.mark.parametrize(
+    ("text", "quote", "value"),
+    [
+        pytest.param(BOTH_BODY, "내국인 학생", "KOREAN", id="및"),
+        pytest.param(
+            "모집 대상: 대한민국 국적자와 외국인 유학생", "대한민국 국적", "KOREAN", id="와"
+        ),
+        pytest.param(
+            "모집 대상: 외국인 유학생 및 내국인 학생", "외국인 유학생", "FOREIGNER", id="유학생 및"
+        ),
+        pytest.param(
+            "모집 대상: 외국인 유학생 및 내국인 학생", "외국인", "FOREIGNER", id="외국인만 인용"
+        ),
+        pytest.param(
+            "Eligibility: Korean nationals and international students",
+            "Korean nationals",
+            "KOREAN",
+            id="영문",
+        ),
+    ],
+)
+def test_nationality_followed_by_another_group_moves_to_other(text, quote, value):
+    output = extract(FakeLlmClient([[nat(quote, expected=value)]]), body_source(text))
+
+    assert [item[:4] for item in shape(output)] == [("other", "TEXT", None, True)]
+
+
+def test_another_group_mentioned_later_in_a_note_does_not_lower_nationality():
+    # 다른 집단이 바로 뒤가 아니라 붙은 단서 안에 나온다. 이 장학금의 대상은 내국인이다.
+    text = "지원 자격: 대한민국 국적의 재학생(교환학생과 외국인 유학생은 별도 선발)"
+    quote = "대한민국 국적의 재학생"
+
+    output = extract(FakeLlmClient([[nat(quote)]]), body_source(text))
+
+    assert shape(output) == [(FIELD, "EQ", "KOREAN", True, quote)]
+
+
+def test_foreigner_written_as_in_next_to_a_korean_in_another_sentence_lowers_both():
+    # 2-B(바로 뒤의 다른 집단)가 걸리지 않는 모양. IN을 EQ로 펴야 공고 단위 규칙이 본다.
+    text = "모집 대상: 내국인 학생. 외국인 유학생도 지원 가능"
+    llm = FakeLlmClient([[nat("내국인 학생"), nat("외국인 유학생", "IN", ["FOREIGNER"])]])
+
+    output = extract(llm, body_source(text))
+
+    assert [item for item in shape(output) if item[0] == FIELD] == []
+
+
+def test_single_value_nationality_in_is_kept_as_that_value():
+    output = extract(
+        FakeLlmClient([[nat("외국인 유학생", "IN", ["FOREIGNER"])]]), body_source(BODY)
+    )
+
+    assert shape(output) == [(FIELD, "EQ", "FOREIGNER", True, "외국인 유학생")]
+
+
+@pytest.mark.parametrize(
+    ("condition", "required"),
+    [
+        pytest.param(
+            nat("외국인 유학생 우대", "IN", ["FOREIGNER"], required=False),
+            False,
+            id="우대는 펴지 않음",
+        ),
+        pytest.param(nat("외국인 유학생", "IN", ["FOREIGNER", "OTHER"]), True, id="계약 밖 값"),
+    ],
+)
+def test_nationality_in_that_is_not_expanded_becomes_other_text(condition, required):
+    output = extract(FakeLlmClient([[condition]]), body_source(BODY))
+
+    assert [item[:4] for item in shape(output)] == [("other", "TEXT", None, required)]
+
+
+def test_refine_group_lowers_a_remaining_nationality_value_seen_with_the_other_before():
+    foreigner = requirement("외국인 유학생", "FOREIGNER", True, "국적 조건")
+    optional = requirement("외국인 유학생 우대", "FOREIGNER", False, "국적 우대")
+
+    both = refine_group([foreigner, optional], nationality_values=frozenset(BACKEND_VALUES))
+    one = refine_group([foreigner, optional], nationality_values=frozenset({"FOREIGNER"}))
+
+    assert [(r.field, r.operator, r.required) for r in both.requirements] == [
+        ("other", "TEXT", True),
+        (FIELD, "EQ", False),
+    ]
+    assert one.requirements == [foreigner, optional]

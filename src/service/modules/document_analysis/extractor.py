@@ -43,6 +43,7 @@ from src.service.modules.document_analysis.contract_validator import (
     GPA_FIELDS,
     INCOME_FIELD,
     NATIONALITY_FIELD,
+    NATIONALITY_VALUES,
     NUMERIC_FIELDS,
     OPERATORS,
     OTHER_FIELD,
@@ -153,6 +154,8 @@ class _UnitResult:
     noise_dropped: int = 0
     # 후처리 규칙 이름 → 적용된 횟수
     refined: Counter = field(default_factory=Counter)
+    # 조건 하나 후처리 전의 필수 국적 값(refine_group의 nationality_values)
+    nationality_values: set[str] = field(default_factory=set)
     input_tokens: int = 0
     output_tokens: int = 0
     # 이 조각의 신청 기간 구절(원문 대조를 통과하고 공백을 정리한 것). 없으면 None
@@ -281,7 +284,8 @@ class ConditionExtractor:
             # 공고 단위 규칙: 함께 만족할 수 없거나 기준이 갈린 필수 값 조건을 낮추거나 합친다.
             # 중복 제거보다 먼저 한다. 낮춰진 조건은 값이 없어 인용문까지 같아야 중복으로 지워진다.
             # 합쳐서 줄어든 조건은 놓친 조건이 아니므로 requirementsComplete를 낮추지 않는다.
-            grouped = refine_group(collected)
+            nationality_values = frozenset().union(*(r.nationality_values for r in results))
+            grouped = refine_group(collected, nationality_values=nationality_values)
             refined.update(rule for rule in grouped.applied if rule is not None)
             merged = len(collected) - len(grouped.requirements)
             collected = grouped.requirements
@@ -391,7 +395,7 @@ class ConditionExtractor:
                 input_tokens=response.input_tokens,
                 output_tokens=response.output_tokens,
             )
-            for item in items:
+            for item in _expand_nationality_in(items) if self._refine else items:
                 converted = _convert(item, index)
                 if isinstance(converted, DropReason):
                     result.dropped[converted] += 1
@@ -400,6 +404,9 @@ class ConditionExtractor:
                 result.text_cleared += converted.text_cleared
                 result.gpa_scale_cleared += converted.gpa_scale_cleared
                 requirement = converted.requirement
+                if requirement.field == NATIONALITY_FIELD and requirement.required:
+                    # _convert를 거친 국적 조건은 EQ와 두 값 가운데 하나다.
+                    result.nationality_values.add(requirement.expected_value)
                 if self._refine:
                     # 인용문이 "선발제외대상" 같은 제목 아래의 항목이면 그 제목을 함께 넘긴다.
                     # 국적 조건이면 인용문이 원문에서 놓인 자리 바로 뒤의 글도 넘긴다(잘린 단서).
@@ -555,6 +562,40 @@ class _Converted:
     text_cleared: bool
     # 인용문에 적혀 있지 않은 gpaScale을 지웠다.
     gpa_scale_cleared: bool
+
+
+def _expand_nationality_in(items: list[object]) -> list[object]:
+    """필수 국적 IN을 값마다 EQ 하나로 편다. 값이 모두 KOREAN·FOREIGNER일 때만.
+
+    Backend는 국적 IN을 받지 않아 _convert가 other + TEXT로 바꾸는데, 그러면 값이 사라져 공고 단위
+    규칙(refine_group)이 보지 못한다. "내국인 학생 및 외국인 유학생"에서 모델이 KOREAN은 EQ로,
+    FOREIGNER는 IN으로 내면 필수 KOREAN만 남아 외국인 유학생이 부적격이 된다. EQ로 펴면 함께 만족할
+    수 없는 필수 조건이 되어 refine_group이 모두 낮춘다. 값이 하나인 IN은 EQ와 뜻이 같다.
+    refine_group에 기대는 변환이라 후처리를 끈 실행에서는 하지 않는다.
+    """
+    expanded: list[object] = []
+    for item in items:
+        values = _nationality_in_values(item)
+        if values is None:
+            expanded.append(item)
+        else:
+            expanded.extend({**item, "operator": "EQ", "expectedValue": value} for value in values)
+    return expanded
+
+
+def _nationality_in_values(item: object) -> list[str] | None:
+    if not isinstance(item, dict):
+        return None
+    if item.get("field") != NATIONALITY_FIELD or item.get("operator") != "IN":
+        return None
+    if item.get("required") is not True:
+        return None
+    values = item.get("expectedValue")
+    if not isinstance(values, list) or not values:
+        return None
+    if not all(type(value) is str and value in NATIONALITY_VALUES for value in values):
+        return None
+    return list(dict.fromkeys(values))
 
 
 def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:

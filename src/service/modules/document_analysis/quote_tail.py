@@ -14,6 +14,10 @@ LLM은 "대한민국 국적 보유자(복수국적자 지원 가능)"에서 앞�
 조건의 단서로 읽는다. 경계를 못 찾아 다른 항목의 글이 조금 섞이더라도, 이 글은 값 조건을 낮추는
 쪽으로만 쓰므로 틀려도 확인 필요가 된다.
 
+first_clause는 뒤 글의 첫 마디(붙은 단서나 쉼표·마침표가 시작하기 전까지)다.
+"외국인| 유학생 제외"처럼 제외 표지가 국적 낱말에 바로 이어진 경우와,
+"대한민국 국적의 재학생| ※ 신·편입생 제외"처럼 다른 조건의 단서인 경우를 가르는 데 쓴다.
+
 인용문이 여러 곳에 있으면 곳마다 하나씩 돌려준다. 찾는 방법은 exclusion_title과 같다(공백의
 종류와 수는 무시).
 
@@ -31,6 +35,8 @@ BRACKET_TAIL_LENGTH = 120
 _CLOSING = {"(": ")", "（": "）", "[": "]", "〔": "〕"}
 # 앞 줄에 붙는 단서가 시작하는 모양
 _NOTE_START = re.compile(r"[(（\[〔※*＊]|단[,\s]|다만")
+# 첫 마디가 끝나는 자리: 붙은 단서가 시작하거나 쉼표·마침표·세미콜론
+_CLAUSE_END = re.compile(r"[(（\[〔※*＊,，.。;]|(?<![가-힣])단[,\s]|다만")
 # 문장 끝(마침표 + 공백)과 한 줄에 이어진 목록의 다음 항목 기호
 _BOUNDARY = re.compile(r"[.。]\s+|\s+[-–•○ㅇ□■▶◦❍]\s+|\s+[①-⑳]|\s+\d{1,2}[.)]\s")
 
@@ -51,6 +57,12 @@ class QuoteTails:
             self._text = _line_text(self._source)
         pattern = re.compile(r"\s+".join(re.escape(part) for part in parts))
         return tuple(_tail(self._text, found.end()) for found in pattern.finditer(self._text))
+
+
+def first_clause(tail: str) -> str:
+    """뒤 글의 첫 마디. 뒤 글이 단서(괄호, ※, "단,")로 시작하면 빈 문자열이다."""
+    found = _CLAUSE_END.search(tail)
+    return tail if found is None else tail[: found.start()]
 
 
 def _tail(text: str, start: int) -> str:

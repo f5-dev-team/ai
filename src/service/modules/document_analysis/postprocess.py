@@ -15,7 +15,8 @@ Backend 근거(06e1ce8)
   TEXT로 보내면 응답 전체가 버려진다. 그래서 국적 값 조건을 낮출 때는 field도 other로 바꾼다
   (_text_changes). 낮추는 코드는 모두 이 함수를 거친다.
 - 국적 값 조건은 12/13 실제 실행에서 모델이 프롬프트를 어긴 모양(복수국적 단서를 잘라 낸 인용문,
-  사업 이름의 "외국인", 우대가 아닌 문장의 우대)을 따로 낮춘다(_nationality_rule). 필수
+  사업 이름의 "외국인", 우대가 아닌 문장의 우대)과, 인용문 바로 뒤에 잘려 나간 제외 표지·다른 집단
+  ("외국인| 유학생 제외", "내국인 학생| 및 외국인 유학생")을 따로 낮춘다(_nationality_rule). 필수
   FOREIGNER가 잘못 붙으면 한국 학생 전원이 부적격이 되므로 넓게 잡는다.
 - 인용문이 수급·차상위 한 낱말인 TEXT 조건은 자동 판정된다(IncomeRule.SPECIAL_TARGET).
   나열에서 한 낱말만 뽑힌 조건을 합치는 규칙은 두지 않는다. 인용문이 원문의 어느 자리에서
@@ -30,9 +31,11 @@ from enum import StrEnum
 
 from src.service.modules.document_analysis.contract_validator import (
     NATIONALITY_FIELD,
+    NATIONALITY_VALUES,
     OTHER_FIELD,
     has_valid_expected_value,
 )
+from src.service.modules.document_analysis.quote_tail import first_clause
 from src.service.modules.document_analysis.schemas import Requirement
 
 
@@ -54,6 +57,8 @@ class Rule(StrEnum):
     NATIONALITY_AMBIGUOUS = "nationality_ambiguous"
     NATIONALITY_PREFERENCE_UNMARKED = "nationality_preference_unmarked"
     FOREIGNER_NOT_STUDENT = "foreigner_not_student"
+    NATIONALITY_EXCLUDED_AFTER = "nationality_excluded_after"
+    NATIONALITY_OTHER_GROUP_AFTER = "nationality_other_group_after"
     # 필수 → 우대
     PREFERENCE = "preference"
     # 표기만
@@ -188,6 +193,13 @@ _NATIONALITY_AMBIGUOUS = re.compile(
 )
 _FOREIGN_STUDENT = "유학생"
 _STARTS_WITH_FOREIGN_STUDENT = re.compile(r"\s*유학생")
+# 국적 값 조건의 인용문 바로 뒤가 다른 집단으로 이어진다: "내국인 학생| 및 외국인 유학생".
+# 두 집단이 모두 대상이므로 한쪽 값만 남기면 다른 쪽이 부적격이 된다.
+_OTHER_GROUP_NEXT = re.compile(
+    r"\s*(?:유학생|학생|자)?\s*(?:및|와|과|,|，|·|ㆍ|/|또는|혹은|이나|그리고|and\s|or\s)\s*"
+    r"(?:외국인|외국\s*국적|내국인|한국인|대한민국\s*국적|유학생|international|foreign|korean)",
+    re.IGNORECASE,
+)
 
 _RANGE_MARK = r"\s*[~∼～\-–]\s*"
 _INCOME_RANGE = re.compile(rf"\d+\s*(?:구간|분위)?{_RANGE_MARK}\d+\s*(?:구간|분위)")
@@ -283,7 +295,9 @@ def exclusion_description(title: str, quote: str) -> str:
     return f"{title}: {quote}"
 
 
-def refine_group(requirements: list[Requirement]) -> GroupRefined:
+def refine_group(
+    requirements: list[Requirement], *, nationality_values: frozenset[str] = frozenset()
+) -> GroupRefined:
     """공고 하나의 조건 전체를 보고, 함께 두면 판정이 틀어지는 필수 값 조건을 TEXT로 낮춘다.
 
     Backend는 필수 조건을 하나씩 판정해 AND로 묶는다. 같은 field의 필수 값 조건(TEXT가 아닌 조건)을
@@ -299,6 +313,10 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
     낮추는 조건 가운데 같은 출처의 EQ 값이 VALUE_LIST_MIN종 이상이면(대상 국가 목록이
     `residenceAddress EQ` 141개로 뽑힌 경우) 목록으로 보고 TEXT 조건 하나로 합친다.
     인용문은 원문에 있어야 하므로 첫 항목의 것을 쓴다. _VALUE_LIST_FIELDS에서만 합친다.
+
+    nationality_values는 조건 하나 후처리(refine) 전의 필수 국적 값이다. 거기에 KOREAN과 FOREIGNER가
+    모두 있으면 남은 필수 국적 값 조건을 모두 낮춘다. refine이 한쪽만 먼저 낮추면("내국인 학생| 및
+    외국인 유학생"의 KOREAN) 위 규칙은 남은 쪽 하나만 보게 되어 그 값이 그대로 남기 때문이다.
     """
     applied: list[Rule | None] = [None] * len(requirements)
     changed: dict[int, Requirement] = {}
@@ -343,6 +361,11 @@ def refine_group(requirements: list[Requirement]) -> GroupRefined:
             removed.update(group[1:])
             for position in group:
                 applied[position] = Rule.VALUE_LIST
+    if NATIONALITY_VALUES <= nationality_values:
+        for position, requirement in enumerate(requirements):
+            if position not in changed and _is_required_nationality_value(requirement):
+                changed[position] = _as_text(requirement)
+                applied[position] = Rule.CONFLICTING_VALUES
     kept = [
         changed.get(position, requirement)
         for position, requirement in enumerate(requirements)
@@ -415,6 +438,15 @@ def _text_changes(requirement: Requirement) -> dict[str, object]:
 
 def _as_text(requirement: Requirement, **changes: object) -> Requirement:
     return requirement.model_copy(update={**_text_changes(requirement), **changes})
+
+
+def _is_required_nationality_value(requirement: Requirement) -> bool:
+    return (
+        requirement.field == NATIONALITY_FIELD
+        and requirement.required
+        and requirement.operator == "EQ"
+        and requirement.expected_value in NATIONALITY_VALUES
+    )
 
 
 def _is_optional_nationality(requirement: Requirement) -> bool:
@@ -496,6 +528,12 @@ def _nationality_rule(
     texts = (quote, requirement.description, *quote_tails)
     if any(_NATIONALITY_AMBIGUOUS.search(text) for text in texts):
         return Rule.NATIONALITY_AMBIGUOUS
+    if any(_EXCLUSION.search(first_clause(tail)) for tail in quote_tails):
+        # "신청 대상: 외국인 유학생 제외"에서 "외국인"만 인용했다. 첫 마디만 본다. 붙은 단서
+        # ("재학생 ※ 신·편입생 제외", "외국인 유학생(교환학생 제외)")는 다른 조건을 좁힐 뿐이다.
+        return Rule.NATIONALITY_EXCLUDED_AFTER
+    if any(_OTHER_GROUP_NEXT.match(tail) for tail in quote_tails):
+        return Rule.NATIONALITY_OTHER_GROUP_AFTER
     if (
         requirement.required
         and requirement.expected_value == "FOREIGNER"
