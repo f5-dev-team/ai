@@ -5,7 +5,11 @@ import re
 
 import pytest
 
-from src.service.modules.document_analysis.contract_validator import FIELDS, OPERATORS
+from src.service.modules.document_analysis.contract_validator import (
+    FIELDS,
+    NATIONALITY_VALUES,
+    OPERATORS,
+)
 from src.service.modules.document_analysis.extractor import (
     PERIOD_QUOTE_KEY,
     PROMPT_PATH,
@@ -50,7 +54,7 @@ def test_prompt_has_no_snake_case_names():
 
 @pytest.mark.parametrize(
     "value",
-    ["ENROLLED", "ON_LEAVE", "GRADUATED", "OTHER", "MALE", "FEMALE"],
+    ["ENROLLED", "ON_LEAVE", "GRADUATED", "OTHER", "MALE", "FEMALE", *sorted(NATIONALITY_VALUES)],
 )
 def test_prompt_lists_the_fixed_string_values(value):
     assert f'"{value}"' in load_prompt()
@@ -61,6 +65,13 @@ def _section(title: str) -> str:
     _, _, rest = load_prompt().partition(f"## {title}\n")
     assert rest, f"절이 없음: {title}"
     return rest.split("\n## ", 1)[0]
+
+
+def _subsection(title: str) -> str:
+    """`## field와 값` 절에서 `### 제목` 아래의 본문만 꺼낸다."""
+    _, _, rest = _section("field와 값").partition(f"### {title}\n")
+    assert rest, f"절이 없음: {title}"
+    return rest.split("\n### ", 1)[0]
 
 
 @pytest.mark.parametrize("phrase", ["선발 순서", "동점자", "예산 소진", "다른 장학금", "잔여 예산"])
@@ -212,11 +223,113 @@ def test_prompt_keeps_grade_and_gpa_as_value_conditions_next_to_other_qualificat
     assert "`previousSemesterGpa` / `GTE` / 3.5" in section
 
 
+# ---------- v5·v6: 국적 ----------
+
+
+def test_prompt_version_is_v6():
+    assert PROMPT_VERSION == "v6"
+
+
+def test_prompt_counts_the_field_names_it_lists():
+    assert f"아래 {len(FIELDS)}개 이름 중 하나" in _section("출력")
+
+
+def test_prompt_writes_nationality_only_as_eq_with_the_two_values():
+    # Backend(ScholarshipConditionRules)는 nationalityType을 EQ와 두 값으로만 받는다.
+    nationality = _subsection("국적")
+
+    assert '연산자는 `EQ`, 값은 `"KOREAN"`과 `"FOREIGNER"` 둘뿐이다' in nationality
+    assert "`IN`, `TEXT`, 다른 값은 쓰지 않는다" in nationality
+    assert '`EQ` `"KOREAN"`' in nationality
+    assert '`EQ` `"FOREIGNER"`' in nationality
+    # 예전 규칙(국적은 항상 other + TEXT)이 남아 있으면 두 규칙이 부딪친다.
+    assert "국적 조건은 `other` + `TEXT` + `null`" not in load_prompt()
+
+
+def test_prompt_sends_unclear_nationality_to_other_text():
+    nationality = _subsection("국적")
+
+    for phrase in ("복수국적", "재외국민", "영주권자", "모두 대상", "특정 나라"):
+        assert phrase in nationality
+    assert "`other` + `TEXT`" in nationality
+    # 값으로 옮기지 않는 경우의 "해당 field + TEXT"가 국적에는 해당하지 않는다고 국적 절에 적는다.
+    assert '"값으로 옮기지 않는 경우"와 "우대·가점 항목"보다 앞선다' in nationality
+    assert "`nationalityType`은 `TEXT`로 쓸 수 없으므로" in nationality
+
+
+def test_prompt_does_not_turn_an_exclusion_of_foreigners_into_korean():
+    nationality = _subsection("국적")
+
+    assert "`외국인 제외`" in nationality
+    assert '`EQ` `"KOREAN"`으로 뒤집지 않는다' in nationality
+
+
+@pytest.mark.parametrize("who", ["가족", "학교", "근로지·부서 이름", "맡을 일", "서류 이름"])
+def test_prompt_uses_nationality_only_for_the_applicant(who):
+    # 0단계에서 본 함정: 다자녀 가정의 자녀 국적, 학교의 "국적", 근로지 이름, 외국인 응대 우대.
+    nationality = _subsection("국적")
+
+    assert "**지원자 본인**" in nationality
+    assert who in nationality.split("**지원자 본인의 국적이 아니다**", 1)[1].split("\n- ", 1)[0]
+
+
+def test_prompt_does_not_make_nationality_from_the_title_alone():
+    # Backend와 정한 형식: 제목에만 '외국인'이 나오면 EQ를 만들지 않는다.
+    nationality = _subsection("국적")
+
+    assert "**지원 자격(신청 대상, 지원 대상, 선발 대상)을 적은 문장**" in nationality
+    title_rule = nationality.split("**제목·사업 이름에만 나온다**", 1)[1]
+    assert "공고 제목" in title_rule
+    assert "그것만으로는 만들지 않는다" in title_rule
+    assert "그 나라에서 본 외국인" in title_rule
+
+
+def test_prompt_writes_a_nationality_preference_as_an_optional_value_condition():
+    # 국적 우대는 nationalityType + EQ + required false(12/13 Backend와 정한 형식).
+    nationality = _subsection("국적")
+
+    assert "`EQ` + 값 + `required: false`" in nationality
+    assert "우대 항목 가운데 국적만 값 조건으로 쓴다" in nationality
+    # 후처리는 인용문에 우대 표지가 없는 국적 우대를 값 조건으로 두지 않는다.
+    assert "`sourceQuote`에 우대라는 말이 들어 있어야 한다" in nationality
+
+
+def test_prompt_keeps_the_note_attached_to_nationality_in_the_quote():
+    # v5(12/13 실제 실행): "국적 부분만 인용"이라고 적었더니 모델이 "(복수국적자 지원 가능)"을
+    # 잘라 내고 EQ로 냈다. 단서가 인용문에 있어야 후처리가 볼 수 있다.
+    nationality = _subsection("국적")
+
+    assert "**거기에 붙은 단서**" in nationality
+    assert "단서를 잘라 내지 않는다: `대한민국 국적 보유자(복수국적자 지원 가능)`" in nationality
+    assert "국적을 말하는 부분만 넣는다" not in load_prompt()
+
+
+def test_prompt_uses_foreigner_only_for_foreign_students():
+    # 사업 이름의 "외국인"(해외 기관이 본 외국인)을 FOREIGNER로 내면 한국 학생이 전원 부적격이 된다.
+    nationality = _subsection("국적")
+
+    assert '외국인 유학생만 지원할 수 있다 → `EQ` `"FOREIGNER"`' in nationality
+
+
+def test_prompt_outside_the_nationality_section_changes_only_what_it_must():
+    # v5는 국적 절 밖(학적 예시, 연산자 문장, 우대 절)에도 문구를 넣었고, 실제 실행에서 국적이 아닌
+    # 조건이 달라졌다. v6는 그 문구를 v4로 되돌렸다. 절 밖에 남는 것은 field 표의 한 줄과
+    # 주소지 절에서 국적 절을 가리키는 한 문장이다.
+    prompt = load_prompt()
+    outside = prompt.replace(_subsection("국적"), "")
+
+    assert outside != prompt
+    assert outside.count("nationalityType") == 1
+    assert "| `nationalityType` | 지원자 본인의 국적 구분 |" in outside
+    assert '국적 조건은 아래 "국적"을 따른다' in outside
+    for phrase in ("KOREAN", "FOREIGNER", "국적 우대", "외국인만 지원할 수 있으므로"):
+        assert phrase not in outside.replace(
+            '`"KOREAN"`(내국인), `"FOREIGNER"`(외국인). `EQ`만 쓴다. 아래 "국적" 참고', ""
+        )
+    assert "학적·나이·학점은 조건을 따로 낸다" not in prompt
+
+
 # ---------- v4: 신청 기간 구절 ----------
-
-
-def test_prompt_version_is_v4():
-    assert PROMPT_VERSION == "v4"
 
 
 def test_schema_puts_the_period_quote_after_the_conditions_and_allows_null():

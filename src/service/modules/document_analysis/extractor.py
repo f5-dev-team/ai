@@ -42,8 +42,12 @@ from src.service.modules.document_analysis.contract_validator import (
     FIELDS,
     GPA_FIELDS,
     INCOME_FIELD,
+    NATIONALITY_FIELD,
+    NATIONALITY_VALUES,
     NUMERIC_FIELDS,
     OPERATORS,
+    OTHER_FIELD,
+    has_valid_expected_value,
 )
 from src.service.modules.document_analysis.exclusion_title import ExclusionTitles
 from src.service.modules.document_analysis.llm import LlmCallError, LlmClient
@@ -52,6 +56,7 @@ from src.service.modules.document_analysis.period_label import has_application_l
 from src.service.modules.document_analysis.postprocess import refine as refine_requirement
 from src.service.modules.document_analysis.postprocess import refine_group
 from src.service.modules.document_analysis.priority import is_exclusion, with_priority
+from src.service.modules.document_analysis.quote_tail import QuoteTails
 from src.service.modules.document_analysis.quotes import (
     SourceIndex,
     has_broken_decimal,
@@ -71,7 +76,7 @@ from src.service.modules.document_analysis.sources import (
 
 logger = logging.getLogger(__name__)
 
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v6"
 PROMPT_PATH = Path(__file__).parent / "prompts" / "condition_extraction.md"
 SCHEMA_NAME = "scholarship_conditions"
 # LLM 출력에서 신청 기간 구절을 담는 키. 응답 계약의 키가 아니라 LLM과 주고받는 이름이다.
@@ -99,7 +104,7 @@ AGE_FIELD = "age"
 MAX_CHILD_AGE_LIMIT = 18
 _ASCII_DIGITS = re.compile(r"[0-9]+")
 # Backend가 값만 비교해서 판정하는 field. 값 조건이면 인용문이 달라도 같은 조건으로 본다.
-VALUE_ONLY_FIELDS = frozenset({"grade", "enrollmentStatus", "gender"})
+VALUE_ONLY_FIELDS = frozenset({"grade", "enrollmentStatus", "gender", NATIONALITY_FIELD})
 
 
 class ConditionExtractionError(Exception):
@@ -149,6 +154,8 @@ class _UnitResult:
     noise_dropped: int = 0
     # 후처리 규칙 이름 → 적용된 횟수
     refined: Counter = field(default_factory=Counter)
+    # 조건 하나 후처리 전의 필수 국적 값(refine_group의 nationality_values)
+    nationality_values: set[str] = field(default_factory=set)
     input_tokens: int = 0
     output_tokens: int = 0
     # 이 조각의 신청 기간 구절(원문 대조를 통과하고 공백을 정리한 것). 없으면 None
@@ -244,11 +251,14 @@ class ConditionExtractor:
         indexes = {id(source): SourceIndex(source) for source in analysis_input.sources}
         # 제외 제목 찾기(출처마다 하나). 항목 나누기는 조건이 처음 나올 때 한 번만 한다.
         titles = {id(source): ExclusionTitles(source) for source in analysis_input.sources}
+        # 인용문 바로 뒤의 글 찾기(출처마다 하나). 국적 조건이 나올 때만 쓴다.
+        tails = {id(source): QuoteTails(source) for source in analysis_input.sources}
 
         def run(unit: ExtractionUnit) -> _UnitResult:
             index = indexes.get(id(unit.source)) or SourceIndex(unit.source)
             unit_titles = titles.get(id(unit.source)) or ExclusionTitles(unit.source)
-            return self._run_unit(unit, index, unit_titles, system_prompt, started_at)
+            unit_tails = tails.get(id(unit.source)) or QuoteTails(unit.source)
+            return self._run_unit(unit, index, unit_titles, unit_tails, system_prompt, started_at)
 
         results: list[_UnitResult] = []
         if units:
@@ -274,7 +284,8 @@ class ConditionExtractor:
             # 공고 단위 규칙: 함께 만족할 수 없거나 기준이 갈린 필수 값 조건을 낮추거나 합친다.
             # 중복 제거보다 먼저 한다. 낮춰진 조건은 값이 없어 인용문까지 같아야 중복으로 지워진다.
             # 합쳐서 줄어든 조건은 놓친 조건이 아니므로 requirementsComplete를 낮추지 않는다.
-            grouped = refine_group(collected)
+            nationality_values = frozenset().union(*(r.nationality_values for r in results))
+            grouped = refine_group(collected, nationality_values=nationality_values)
             refined.update(rule for rule in grouped.applied if rule is not None)
             merged = len(collected) - len(grouped.requirements)
             collected = grouped.requirements
@@ -341,6 +352,7 @@ class ConditionExtractor:
         unit: ExtractionUnit,
         index: SourceIndex,
         titles: ExclusionTitles,
+        tails: QuoteTails,
         system_prompt: str,
         started_at: float,
     ) -> _UnitResult:
@@ -383,7 +395,7 @@ class ConditionExtractor:
                 input_tokens=response.input_tokens,
                 output_tokens=response.output_tokens,
             )
-            for item in items:
+            for item in _expand_nationality_in(items) if self._refine else items:
                 converted = _convert(item, index)
                 if isinstance(converted, DropReason):
                     result.dropped[converted] += 1
@@ -392,10 +404,19 @@ class ConditionExtractor:
                 result.text_cleared += converted.text_cleared
                 result.gpa_scale_cleared += converted.gpa_scale_cleared
                 requirement = converted.requirement
+                if requirement.field == NATIONALITY_FIELD and requirement.required:
+                    # _convert를 거친 국적 조건은 EQ와 두 값 가운데 하나다.
+                    result.nationality_values.add(requirement.expected_value)
                 if self._refine:
                     # 인용문이 "선발제외대상" 같은 제목 아래의 항목이면 그 제목을 함께 넘긴다.
+                    # 국적 조건이면 인용문이 원문에서 놓인 자리 바로 뒤의 글도 넘긴다(잘린 단서).
+                    quote = requirement.source_quote or ""
                     refined = refine_requirement(
-                        requirement, exclusion_title=titles.find(requirement.source_quote or "")
+                        requirement,
+                        exclusion_title=titles.find(quote),
+                        quote_tails=tails.find(quote)
+                        if requirement.field == NATIONALITY_FIELD
+                        else (),
                     )
                     result.refined.update(refined.rules)
                     if refined.requirement is None:
@@ -543,6 +564,40 @@ class _Converted:
     gpa_scale_cleared: bool
 
 
+def _expand_nationality_in(items: list[object]) -> list[object]:
+    """필수 국적 IN을 값마다 EQ 하나로 편다. 값이 모두 KOREAN·FOREIGNER일 때만.
+
+    Backend는 국적 IN을 받지 않아 _convert가 other + TEXT로 바꾸는데, 그러면 값이 사라져 공고 단위
+    규칙(refine_group)이 보지 못한다. "내국인 학생 및 외국인 유학생"에서 모델이 KOREAN은 EQ로,
+    FOREIGNER는 IN으로 내면 필수 KOREAN만 남아 외국인 유학생이 부적격이 된다. EQ로 펴면 함께 만족할
+    수 없는 필수 조건이 되어 refine_group이 모두 낮춘다. 값이 하나인 IN은 EQ와 뜻이 같다.
+    refine_group에 기대는 변환이라 후처리를 끈 실행에서는 하지 않는다.
+    """
+    expanded: list[object] = []
+    for item in items:
+        values = _nationality_in_values(item)
+        if values is None:
+            expanded.append(item)
+        else:
+            expanded.extend({**item, "operator": "EQ", "expectedValue": value} for value in values)
+    return expanded
+
+
+def _nationality_in_values(item: object) -> list[str] | None:
+    if not isinstance(item, dict):
+        return None
+    if item.get("field") != NATIONALITY_FIELD or item.get("operator") != "IN":
+        return None
+    if item.get("required") is not True:
+        return None
+    values = item.get("expectedValue")
+    if not isinstance(values, list) or not values:
+        return None
+    if not all(type(value) is str and value in NATIONALITY_VALUES for value in values):
+        return None
+    return list(dict.fromkeys(values))
+
+
 def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:
     """LLM 조건 하나를 응답 조건으로 바꾼다. 뺄 때는 이유를 돌려준다."""
     try:
@@ -560,6 +615,7 @@ def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:
     if match is None:
         return DropReason.QUOTE_NOT_FOUND
 
+    field_name = condition.field
     operator = condition.operator
     expected = condition.expected_value
     gpa_scale = condition.gpa_scale
@@ -591,14 +647,25 @@ def _convert(item: object, index: SourceIndex) -> _Converted | DropReason:
         # 조건과 기준 점수는 그대로 두고 gpaScale만 지운다.
         gpa_scale = None
         gpa_scale_cleared = True
-    expected = _normalize_expected_value(condition.field, operator, expected)
+    if field_name == NATIONALITY_FIELD:
+        if gpa_scale is not None:
+            # 국적에는 만점이 없다. 그대로 두면 계약 위반으로 조건이 빠진다.
+            gpa_scale = None
+            gpa_scale_cleared = True
+        if not has_valid_expected_value(field_name, operator, expected):
+            # Backend는 국적 조건을 EQ와 KOREAN·FOREIGNER 두 값으로만 받는다. TEXT, IN, 다른 값은
+            # 조건 하나가 아니라 응답 전체를 버리게 만든다. 문장은 남기고, 정해진 항목이 없는
+            # 확인 필요 조건(other + TEXT)으로 바꾼다.
+            downgraded = downgraded or operator != "TEXT"
+            field_name, operator, expected = OTHER_FIELD, "TEXT", None
+    expected = _normalize_expected_value(field_name, operator, expected)
 
     location = None
     if match.document_id is not None:
         location = SourceLocation(document_id=match.document_id, page=match.page, section=None)
     try:
         requirement = Requirement(
-            field=condition.field,
+            field=field_name,
             operator=operator,
             expected_value=expected,
             gpa_scale=gpa_scale,
@@ -679,7 +746,7 @@ def _remove_duplicates(requirements: list[Requirement]) -> list[Requirement]:
     """같은 조건은 하나만 남긴다. 남은 조건의 순서는 바꾸지 않는다.
 
     1단계: 구조와 인용문이 모두 같은 조건(_duplicate_key)은 하나만 남긴다.
-    2단계: 학년·학적·성별의 값 조건은 여러 출처에서 나왔으면 인용문이 달라도 한 출처의 것만
+    2단계: 학년·학적·성별·국적의 값 조건은 여러 출처에서 나왔으면 인용문이 달라도 한 출처의 것만
     남긴다(_value_only_key). 같은 출처 안에서는 1단계까지만 한다. 한 문서 안에서 인용문이 다르면
     대상 집단이나 학기 같은 단서가 다른 조건일 수 있다.
 
@@ -733,7 +800,7 @@ def _duplicate_key(requirement: Requirement) -> tuple[object, ...]:
 
 
 def _value_only_key(requirement: Requirement) -> tuple[object, ...] | None:
-    # 학년·학적·성별의 값 조건은 Backend가 값만 비교해서 판정하므로 값이 같으면 판정도 같다.
+    # 학년·학적·성별·국적의 값 조건은 Backend가 값만 비교해서 판정하므로 값이 같으면 판정도 같다.
     # 본문과 첨부는 표현이 달라 인용문이 다르고, 그대로 두면 화면에 같은 조건이 두 번 보인다.
     # TEXT 조건은 값이 없고 인용문이 곧 내용이라 여기에 넣지 않는다.
     if requirement.field not in VALUE_ONLY_FIELDS or requirement.operator == "TEXT":
